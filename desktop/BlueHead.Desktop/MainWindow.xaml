@@ -271,6 +271,10 @@
 
        <Border Height="1" Background="#EEF2F4" Margin="0,18"/>
 
+       <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="用 Windows 媒体键控制连接的设备"/><TextBlock Text="专用蓝牙收到曲目信息时，可用键盘播放、暂停或切歌。多台设备一起播放时，可在 Windows 媒体面板选择要控制的曲目。" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,12,0"/></StackPanel><CheckBox x:Name="WindowsMediaKeysToggle" Grid.Column="1" Style="{StaticResource Switch}" IsChecked="True" VerticalAlignment="Center" Checked="WindowsMediaKeysChanged" Unchecked="WindowsMediaKeysChanged" AutomationProperties.Name="用 Windows 媒体键控制连接的设备"/></Grid>
+
+       <Border Height="1" Background="#EEF2F4" Margin="0,18"/>
+
        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="登录 Windows 后启动"/><TextBlock Text="登录后在托盘待命，不会自动开始接收或切换驱动" Style="{StaticResource Caption}" Margin="0,5,12,0"/></StackPanel><CheckBox x:Name="AutoStartToggle" Grid.Column="1" Style="{StaticResource Switch}" VerticalAlignment="Center" AutomationProperties.Name="登录 Windows 后启动"/></Grid>
 
       </StackPanel></Border>

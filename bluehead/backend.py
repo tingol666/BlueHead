@@ -569,6 +569,9 @@ class Receiver:
         registered = self.sessions.get(key) is session or bool(self.le_audio and self.le_audio.media.get(key) is session)
         if not registered or session.closed:
             return
+        peer = self.avrcp.peers.get(key) if self.avrcp else None
+        if peer is not None:
+            peer.media_started()
         session._policy_sink = sink
         previous = self.media_sessions().get(key)
         prefer_current = (previous is not None and previous is not session and not previous.closed
@@ -723,7 +726,7 @@ class Receiver:
             # A native response from an old selection never labels a new one.
             broadcast['audio'] = metrics if manager.session is session and manager.sink.token is token else {}
         if not self.retiring and not self.stop_event.is_set():
-            self.emit('telemetry', running=True, audio=self.mixer.snapshot(), devices=self.live_snapshot(),
+            self.emit('telemetry', running=True, audio=self.mixer.snapshot(), devices=self.live_snapshot(), media_owner=self.media_owner,
                       devices_complete=devices_complete, broadcast=broadcast)
 
     def on_connection(self, connection):
@@ -1276,7 +1279,7 @@ class Receiver:
                     errors.append(str(error))
             return mapped, errors
 
-    async def action(self, action, key):
+    async def action(self, action, key, control_session=None):
         if self.native:
             operation = (self.native.connect(key) if action == 'shared_connect' else
                          self.native.refresh() if action == 'shared_refresh' else
@@ -1293,7 +1296,17 @@ class Receiver:
             from .le_audio.commands import execute
             await execute(self, key)
         elif action in ("play", "pause", "play_pause", "stop", "next", "previous") and self.avrcp:
-            await self.avrcp.command(key, action)
+            if control_session is None:
+                await self.avrcp.command(key, action)
+            else:
+                def permitted():
+                    if (self.retiring or self.stop_event.is_set() or self.voice_in_use() or
+                            self.voice_protection and self.voice_protection.reservation is not None):
+                        return False
+                    if self.settings.media_mode != "single" or self.media_owner == key:
+                        return True
+                    return self.media_owner is None and set(self.connection_keys()) == {key}
+                await self.avrcp.command(key, action, control_session=control_session, permitted=permitted)
         elif action == "media_mode":
             await self.set_media_mode(key)
         elif action == "select_media":
@@ -1417,9 +1430,11 @@ class Runner:
         if self.loop and self.loop.is_running() and self.receiver:
             self.loop.call_soon_threadsafe(self.receiver.stop_event.set)
 
-    def action(self, action, key):
+    def action(self, action, key, control_session=None):
         if self.loop and self.receiver:
-            future = asyncio.run_coroutine_threadsafe(self.receiver.action(action, key), self.loop)
+            operation = (self.receiver.action(action, key) if control_session is None else
+                         self.receiver.action(action, key, control_session))
+            future = asyncio.run_coroutine_threadsafe(operation, self.loop)
             def done(f):
                 try:
                     f.result()

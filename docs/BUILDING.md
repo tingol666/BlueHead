@@ -5,6 +5,7 @@
 ## 工具链
 
 - Python 3.13，`global.json` 固定的 .NET SDK，MSYS2 UCRT64 GCC/G++、bash、make、diffutils。
+- 桌面编译使用 Windows 10 或 11 SDK 的 WinRT 引用元数据（建议 10.0.19041 或更新版本）。媒体键运行时使用 Windows 自带的系统媒体控件。
 - NSIS 3 用于生成安装器。
 - 首次恢复 Python、NuGet 依赖需要联网；固定上游源码、摘要和许可材料在 `vendor/`。
 

@@ -92,7 +92,7 @@ public partial class MainWindow
         Loaded += async (_, _) =>
         {
             if (offline) { applying = false; StartButton.IsEnabled = true; return; }
-            LoadPreferences(); SetupTray();
+            LoadPreferences(); SetupTray(); InitializeWindowsMedia();
             try { await EnsureBackend(); timer.Start(); }
             catch (Exception error) { ApplyEngineFailure(engine.Generation, error.Message); }
         };
@@ -102,6 +102,7 @@ public partial class MainWindow
         try { preferences = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(Path.Combine(dataDirectory, "desktop.json"))) ?? new(); }
         catch (Exception error) when (error is IOException or JsonException) { }
         TrayToggle.IsChecked = preferences.Tray; AutoStartToggle.IsChecked = preferences.AutoStart;
+        WindowsMediaKeysToggle.IsChecked = preferences.WindowsMediaKeys;
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BLUEHEAD_SOURCE_ROOT")))
         { AutoStartToggle.IsEnabled = false; AutoStartToggle.ToolTip = "源码运行不修改 Windows 自启动。请在正式安装的程序中设置。"; }
     }
@@ -174,7 +175,7 @@ public partial class MainWindow
         voiceInUse = mediaProtected = systemAudioActive = systemFeedbackBlocked = refreshingAudio = false;
         sessionMediaOnly = mediaModePending = false; systemAudioRequest = null;
         pending.Clear(); queuedGains.Clear(); gainTimer.Stop(); audioHealthNotices.Clear();
-        State.Devices.Clear(); devices.Clear(); telemetry = null;
+        State.Devices.Clear(); devices.Clear(); mediaOwnerKey = ""; telemetry = null;
         DiagnosticsText.Text = "当前没有有效接收会话。";
         UpdateDevices(); UpdateMixState(); UpdateMediaControls();
     }
@@ -326,7 +327,7 @@ public partial class MainWindow
         }
         else if (kind == "recovery")
         {
-            stopping = false; SetRunning(true);
+            stopping = false; ClearSession(); SetRunning(true);
             StatusTitle.Text = "正在恢复蓝牙"; StatusDetail.Text = message.Text("message");
         }
         else if (kind == "status")
@@ -366,11 +367,13 @@ public partial class MainWindow
         }
         else if (kind == "media_owner")
         {
+            mediaOwnerKey = message.Text("key");
             foreach (var card in State.Devices)
             {
-                card.IsMediaSelected = card.Key == message.Text("key");
+                card.IsMediaSelected = card.Key == mediaOwnerKey;
                 card.MediaAction = card.IsMediaSelected ? "当前播放" : "切换播放";
             }
+            RefreshWindowsMedia();
         }
         else if (kind == "media_mode")
         {
@@ -401,6 +404,7 @@ public partial class MainWindow
             if (message.TryGetProperty("running", out var receiverRunning) && !receiverRunning.GetBoolean())
             { ClearSession(); SetRunning(false); return; }
             telemetry = message.Clone();
+            if (message.TryGetProperty("media_owner", out _)) mediaOwnerKey = message.Text("media_owner");
             var audio = message.GetProperty("audio");
             DiagnosticsText.Text = audio.TryGetProperty("native_mixer", out var native)
                 ? $"音频引擎：{(native.GetBoolean() ? "原生 PCM 混音" : "兼容混音")}\n媒体缓冲：{audio.GetProperty("media_buffer_ms")} ms\n语音缓冲：{audio.GetProperty("call_buffer_ms")} ms\n缓冲不足：{audio.GetProperty("underruns")}\n回调竞争：{audio.GetProperty("callback_contentions")}"
@@ -424,7 +428,11 @@ public partial class MainWindow
                     ObserveMediaHealth(key, stream);
                     ApplyLiveAudio(card, stream);
                     if (stream.TryGetProperty("media", out var media)) mediaProtected |= media.Flag("protected");
-                    if (stream.TryGetProperty("call", out var voice)) voiceInUse |= voice.Flag("active");
+                    if (stream.TryGetProperty("call", out var voice))
+                    {
+                        card.VoiceChannelOpen = voice.Flag("active");
+                        voiceInUse |= card.VoiceChannelOpen;
+                    }
                     if (stream.TryGetProperty("call", out var call) && call.Flag("system_audio_active")) systemAudioActive = true;
                     if (stream.TryGetProperty("call", out var feedback)) systemFeedbackBlocked |= feedback.Flag("system_feedback_blocked");
                 }
@@ -467,7 +475,10 @@ public partial class MainWindow
                     card.CanHangup = phase is "incoming" or "active" or "outgoing";
                     card.LiveDetails = card.CallDescription + "\n" + VoiceCodecStatus;
                     break;
-                case "microphone": if (message.Flag("active")) card.LiveDetails = "语音通道已连接 · 麦克风已启用\n" + VoiceCodecStatus; break;
+                case "microphone":
+                    card.VoiceChannelOpen = message.Flag("active");
+                    if (card.VoiceChannelOpen) card.LiveDetails = "语音通道已连接 · 麦克风已启用\n" + VoiceCodecStatus;
+                    break;
                 case "avrcp": card.ApplyRemoteMedia(message); break;
             }
             UpdateDevices();
@@ -724,10 +735,11 @@ public partial class MainWindow
         AdapterPicker.IsEnabled = settings.mode != "native" && !running && !driverBusy;
         UpdateDriverActions(); UpdateMixState(); UpdateMediaControls(); UpdateSetupState(); UpdateProtocolAvailability();
     }
-    private bool VoiceBusy => voiceInUse || State.Devices.Any(card => card.CanAnswer || card.CanHangup);
+    private bool VoiceBusy => voiceInUse || State.Devices.Any(card => card.CanAnswer || card.CanHangup || card.VoiceChannelOpen);
     private void UpdateMediaControls()
     {
         if (CodecPicker == null || PlaybackModePicker == null) return;
+        RefreshWindowsMedia();
         var dedicated = settings.mode != "native";
         MediaHealth.SetContext(settings.mode + "/" + settings.media_mode);
         CodecPicker.IsEnabled = CodecSettingsButton.IsEnabled = dedicated && !driverBusy;
@@ -1136,7 +1148,7 @@ public partial class MainWindow
         if (driverBusy) { e.Cancel = true; ShowNotice("正在处理驱动，请等待操作完成。"); return; }
         if (!offline && preferences.Tray && !allowClose && !closing) { e.Cancel = true; Hide(); return; }
         if (closing) { e.Cancel = true; return; }
-        e.Cancel = true; closing = true; CancelDriverRecheck(); timer.Stop(); StartButton.IsEnabled = false; FooterStatus.Text = "正在关闭蓝牙与麦克风…";
+        e.Cancel = true; closing = true; RefreshWindowsMedia(); CancelDriverRecheck(); timer.Stop(); StartButton.IsEnabled = false; FooterStatus.Text = "正在关闭蓝牙与麦克风…";
         receptionRequested = false;
         IsEnabled = false;
         // An already-dead backend makes every await complete synchronously.

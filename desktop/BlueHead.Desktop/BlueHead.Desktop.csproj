@@ -8,10 +8,16 @@
     <ApplicationIcon>../../bluehead/assets/bluehead.ico</ApplicationIcon>
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <StartupObject>BlueHead.Desktop.Program</StartupObject>
+    <WindowsKitRoot>$([Microsoft.Build.Utilities.ToolLocationHelper]::GetPlatformSDKLocation('Windows','10.0'))</WindowsKitRoot>
+    <WindowsKitVersion>$([Microsoft.Build.Utilities.ToolLocationHelper]::GetLatestSDKTargetPlatformVersion('Windows','10.0'))</WindowsKitVersion>
   </PropertyGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
+    <Reference Include="Windows">
+      <HintPath>$(WindowsKitRoot)UnionMetadata\$(WindowsKitVersion)\Windows.winmd</HintPath>
+      <Private>false</Private>
+    </Reference>
     <PackageReference Include="WPF-UI" Version="4.3.0" />
     <ProjectReference Include="../BlueHead.Platform/BlueHead.Platform.csproj" />
   </ItemGroup>

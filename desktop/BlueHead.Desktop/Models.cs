@@ -53,11 +53,31 @@ public sealed class DeviceCard : INotifyPropertyChanged
     public double UplinkVolume { get => uplink; set { if (Math.Abs(uplink - value) < .01) return; uplink = value; Changed(); } }
     public bool CanAnswer { get => answer; set { answer = value; Changed(); Changed(nameof(CallVisible)); } }
     public bool CanHangup { get => hangup; set { hangup = value; Changed(); Changed(nameof(CallVisible)); } }
+    internal bool VoiceChannelOpen { get; set; }
     public bool CanMix { get => mixing; set { mixing = value; Changed(); } }
     private bool remoteConnected;
     private string trackTitle = "", trackArtist = "", trackAlbum = "", playbackStatus = "unknown";
     private double? durationMs, positionMs, standardVolume;
     private readonly HashSet<string> remoteControls = new(StringComparer.Ordinal);
+    private string controlSession = "";
+    internal SystemMediaItem? WindowsMediaItem()
+    {
+        if (!remoteConnected || controlSession.Length == 0 || playbackStatus == "error") return null;
+        var title = DisplayMetadata(trackTitle);
+        var artist = DisplayMetadata(trackArtist);
+        var album = DisplayMetadata(trackAlbum);
+        if (title.Length + artist.Length + album.Length == 0) return null;
+        var buttons = MediaButtons.None;
+        if (CanPrevious) buttons |= MediaButtons.Previous;
+        if (CanNext) buttons |= MediaButtons.Next;
+        if (remoteControls.Contains("stop")) buttons |= MediaButtons.Stop;
+        if (CanPlayPause) buttons |= PlaybackAction == "play" ? MediaButtons.Play : MediaButtons.Pause;
+        // AVRCP reports milliseconds, with all bits set reserved for unknown.
+        long? duration = durationMs is > 0 and < uint.MaxValue ? (long)durationMs.Value : null;
+        long? position = duration.HasValue && positionMs is >= 0 and < uint.MaxValue
+            ? Math.Min(duration.Value, (long)positionMs.Value) : null;
+        return new(controlSession, title, artist, album, playbackStatus, buttons, duration, position);
+    }
     public bool HasRemoteMedia => remoteConnected;
     public string TrackDescription => string.Join(" · ", new[] { DisplayMetadata(trackTitle), DisplayMetadata(trackArtist) }.Where(value => value.Length > 0)) is { Length: > 0 } text ? text : "暂无曲目信息";
     public string PlaybackAction => playbackStatus == "playing" ? "pause" : playbackStatus is "paused" or "stopped" ? "play" : "";
@@ -100,6 +120,7 @@ public sealed class DeviceCard : INotifyPropertyChanged
     public void ApplyRemoteMedia(JsonElement message)
     {
         if (message.TryGetProperty("connected", out var connected)) remoteConnected = connected.ValueKind == JsonValueKind.True;
+        if (message.TryGetProperty("control_session", out _)) controlSession = message.Text("control_session");
         if (message.TryGetProperty("title", out _)) trackTitle = MetadataText(message.Text("title"));
         if (message.TryGetProperty("artist", out _)) trackArtist = MetadataText(message.Text("artist"));
         if (message.TryGetProperty("album", out _)) trackAlbum = MetadataText(message.Text("album"));
@@ -121,7 +142,7 @@ public sealed class DeviceCard : INotifyPropertyChanged
         }
         if (!remoteConnected)
         {
-            trackTitle = trackArtist = trackAlbum = ""; playbackStatus = "unknown"; remoteControls.Clear();
+            controlSession = trackTitle = trackArtist = trackAlbum = ""; playbackStatus = "unknown"; remoteControls.Clear();
             durationMs = positionMs = standardVolume = null;
         }
         foreach (var name in new[] { nameof(HasRemoteMedia), nameof(TrackDescription), nameof(RemoteDetails), nameof(PlaybackAction), nameof(CanPrevious), nameof(CanNext), nameof(CanPlayPause), nameof(PlaybackIcon), nameof(PlaybackHint) }) Changed(name);
@@ -198,4 +219,5 @@ public sealed class UiSettings
 {
     public bool Tray { get; set; } = true;
     public bool AutoStart { get; set; }
+    public bool WindowsMediaKeys { get; set; } = true;
 }

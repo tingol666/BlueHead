@@ -349,7 +349,15 @@ class Engine:
                                   "play", "pause", "play_pause", "stop", "next", "previous", "shared_connect"):
                 raise ValueError("不支持的设备操作")
             key = str(message.get("key", ""))[:200]
-            if operation == 'disconnect' and self.settings.mode == 'native' and not running:
+            if "control_session" in message:
+                token = message["control_session"]
+                if (operation not in ("play", "pause", "stop", "next", "previous") or
+                        not isinstance(token, str) or len(token) != 32 or
+                        any(char not in "0123456789abcdef" for char in token)):
+                    raise ValueError("媒体控制会话无效")
+                if self.settings.mode != "native" and running:
+                    self.runner.action(operation, key, token)
+            elif operation == 'disconnect' and self.settings.mode == 'native' and not running:
                 from .native import selected_sources, save_source_choices
                 selected = selected_sources(self.directory)
                 selected.discard(key)

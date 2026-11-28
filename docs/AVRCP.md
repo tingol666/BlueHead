@@ -57,6 +57,12 @@ Metadata is personal listening information. Snapshots are ephemeral and the
 control implementation never logs raw packets, song titles or artists. Do not
 automatically include these fields in persistent logs or exported diagnostics.
 
+## Windows media keys
+
+The desktop creates a Windows System Media Transport Controls session for each eligible source. A session requires a live AVRCP control channel and a usable title, artist or album. The desktop passes through the fields the remote player supplies. It publishes a read-only timeline when both duration and position are known. Windows selects the active session for keyboard commands. In mixed playback each device has a separate session. In single-device playback the controls follow the receiver's selected source.
+
+Each button press carries its control channel's session ID to the Bluetooth loop. Both sides check the target again before sending a command. Ending reception, losing metadata or entering a voice session withdraws the controls. Windows shared playback retains system ownership. Audio samples continue through the existing native renderer. When a player supports metadata reads but omits notifications, the control channel periodically refreshes the available fields. [Microsoft system media transport controls](https://learn.microsoft.com/en-us/windows/apps/develop/media-playback/system-media-transport-controls)
+
 ## Volume ownership
 
 AVRCP's standard range is 0..127, representing 0..100% rendering volume. The

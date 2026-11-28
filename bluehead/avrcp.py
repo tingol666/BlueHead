@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 from dataclasses import dataclass, field
 import logging
 import math
 import random
 import struct
 import time
+import uuid
 
 from bumble import avc, avctp, avrcp, core, l2cap
 
@@ -29,6 +31,8 @@ Command = avc.CommandFrame.CommandType
 Pdu = avrcp.PduId
 Event = avrcp.EventId
 Key = avc.PassThroughFrame.OperationId
+MEDIA_KEYS = {"play": Key.PLAY, "pause": Key.PAUSE, "stop": Key.STOP,
+              "next": Key.FORWARD, "previous": Key.BACKWARD}
 
 
 class AvrcpError(Exception):
@@ -40,6 +44,10 @@ class PeerDisconnected(AvrcpError):
 
 
 class Rejected(AvrcpError):
+    pass
+
+
+class KeyNotImplemented(Rejected):
     pass
 
 
@@ -173,14 +181,22 @@ class Peer:
             self.volume = 127
             logger.warning("AVRCP initial volume callback failed")
         self.volume_listener = None
-        self.state = dict(connected=False, title="", artist="", album="", duration_ms=None,
+        self.state = dict(connected=False, control_session="", title="", artist="", album="", duration_ms=None,
                           position_ms=None, playback_status="unknown", controls=False,
                           volume=self.volume / 127)
         self.metadata_task = None
         self.metadata_dirty = False
+        self.metadata_uncertain = False
+        self.status_task = None
+        self.bootstrap_done = False
+        self.next_media_probe = 0.0
         self.metadata_revision = 0
+        self.track_revision = self.status_revision = 0
+        self.metadata_track_revision = -1
         self.supported_events = set()
+        self.readable_status = self.readable_metadata = False
         self.command_lock = asyncio.Lock()
+        self.pending_system_keys = 0
         connection.once(connection.EVENT_DISCONNECTION, lambda *_: self.close())
 
     def spawn(self, awaitable):
@@ -219,7 +235,12 @@ class Peer:
         self.channel = channel
         self.transport = _Transport(channel, lambda *args: self.receive(channel, *args), self.manager.command_timeout)
         channel.on(channel.EVENT_CLOSE, lambda: self.channel_closed(channel))
-        self.publish(connected=True, controls=True)
+        self.supported_events.clear()
+        self.readable_status = self.readable_metadata = False
+        self.metadata_uncertain = False
+        self.bootstrap_done = False
+        self.next_media_probe = 0.0
+        self.publish(connected=True, controls=True, control_session=uuid.uuid4().hex)
         self.spawn(self.bootstrap())
 
     @staticmethod
@@ -241,7 +262,7 @@ class Peer:
             if task is not current and task is not self.retry_task:
                 task.cancel()
         self.metadata_task = None
-        self.publish(connected=False, controls=False, title="", artist="", album="", duration_ms=None,
+        self.publish(connected=False, controls=False, control_session="", title="", artist="", album="", duration_ms=None,
                      position_ms=None, playback_status="unknown")
 
     def channel_closed(self, channel):
@@ -370,15 +391,22 @@ class Peer:
                 pass
         self.spawn(abort())
 
-    async def press(self, key):
+    async def press(self, key, permitted=None):
+        channel = self.channel
         async with self.command_lock:
+            if channel is None or self.channel is not channel or (permitted and not permitted()):
+                return False
             try:
                 await self._key(key, True)
             finally:
                 # Even a lost press response may mean the target is holding a key.
-                if self.transport and not self.closed:
-                    release = self.spawn(self._key(key, False))
+                if self.channel is channel and not self.closed:
+                    async def release_key():
+                        if self.channel is channel:
+                            await self._key(key, False)
+                    release = self.spawn(release_key())
                     await asyncio.shield(release)
+        return True
 
     async def _key(self, key, pressed):
         flag = avc.PassThroughFrame.StateFlag.PRESSED if pressed else avc.PassThroughFrame.StateFlag.RELEASED
@@ -390,6 +418,8 @@ class Peer:
                                                         flag, key, b""))
             async with asyncio.timeout(self.manager.command_timeout):
                 code, _ = await transaction.future
+            if code == Response.NOT_IMPLEMENTED:
+                raise KeyNotImplemented("media key not implemented")
             if code != Response.ACCEPTED:
                 raise Rejected("media key rejected")
         except (TimeoutError, asyncio.CancelledError):
@@ -581,21 +611,72 @@ class Peer:
         for event in (Event.PLAYBACK_STATUS_CHANGED, Event.TRACK_CHANGED, Event.NOW_PLAYING_CONTENT_CHANGED,
                       Event.ADDRESSED_PLAYER_CHANGED, Event.PLAYBACK_POS_CHANGED):
             if event in supported:
-                self.spawn(self.monitor(event))
+                self.spawn(self.monitor_subscription(event, self.channel))
         try:
             await self.refresh_status()
         except (AvrcpError, TimeoutError, ValueError):
             pass
         self.refresh_metadata()
+        self.bootstrap_done = True
+        self.spawn(self.poll_missing_notifications())
+
+    def schedule_status(self):
+        if self.status_task is None or self.status_task.done():
+            self.status_task = self.spawn(self.refresh_status())
+
+    def media_started(self):
+        # Idle phones can reject the first read and later open a real player.
+        # Retry on a new media stream without turning an unsupported PDU into
+        # continuous traffic or probing while the control channel starts.
+        now = time.monotonic()
+        if not self.channel or not self.bootstrap_done or now < self.next_media_probe:
+            return
+        self.next_media_probe = now + 3
+        if not self.readable_metadata:
+            self.refresh_metadata()
+        if not self.readable_status:
+            self.schedule_status()
+
+    async def monitor_subscription(self, event, channel):
+        try:
+            await self.monitor(event)
+        finally:
+            if self.channel is channel:
+                self.supported_events.discard(event)
+
+    async def poll_missing_notifications(self):
+        # Some players answer reads but never implement change notifications.
+        # Only repeat reads known to work. A failed poll withdraws stale data
+        # and stops polling that PDU until another successful read or reconnect.
+        while self.channel and not self.closed:
+            await asyncio.sleep(5)
+            if self.readable_status and Event.PLAYBACK_STATUS_CHANGED not in self.supported_events:
+                try:
+                    await self.refresh_status()
+                except (AvrcpError, TimeoutError, ValueError):
+                    self.readable_status = False
+                    self.publish(playback_status="unknown", position_ms=None)
+            if self.readable_metadata and Event.TRACK_CHANGED not in self.supported_events:
+                self.refresh_metadata(invalidate_on_failure=True)
 
     async def refresh_status(self):
+        track_revision, status_revision = self.track_revision, self.status_revision
+        session = self.state["control_session"]
         data = await self.request(Pdu.GET_PLAY_STATUS)
         if len(data) != 9:
             raise ValueError("invalid play status length")
+        if session != self.state["control_session"]:
+            return
         duration, position, status = struct.unpack(">IIB", data)
-        self.publish(duration_ms=None if duration == 0xFFFFFFFF else duration,
-                     position_ms=None if position == 0xFFFFFFFF else position,
-                     playback_status=_status(status))
+        self.readable_status = True
+        update = {}
+        if track_revision == self.track_revision:
+            update.update(duration_ms=None if duration == 0xFFFFFFFF else duration,
+                          position_ms=None if position == 0xFFFFFFFF else position)
+        if status_revision == self.status_revision:
+            update["playback_status"] = _status(status)
+        if update:
+            self.publish(**update)
 
     async def monitor(self, event):
         while self.channel and not self.closed:
@@ -610,12 +691,12 @@ class Peer:
                     code, data = await transaction.future
                 if code not in (Response.INTERIM, Response.CHANGED):
                     return
-                self.handle_event(data)
+                self.handle_event(data, changed=code == Response.CHANGED)
                 if code == Response.INTERIM:
                     code, data = await transaction.changed
                     if code != Response.CHANGED:
                         return
-                    self.handle_event(data)
+                    self.handle_event(data, changed=True)
             except (AvrcpError, TimeoutError, ValueError):
                 uncertain = True
                 return
@@ -624,25 +705,37 @@ class Peer:
                 if not transaction.changed.done():
                     transaction.changed.cancel()
 
-    def handle_event(self, data):
+    def handle_event(self, data, changed=False):
         if data[0] == Event.PLAYBACK_STATUS_CHANGED and len(data) == 2:
+            self.status_revision += 1
             self.publish(playback_status=_status(data[1]))
         elif data[0] == Event.PLAYBACK_POS_CHANGED and len(data) == 5:
             value = int.from_bytes(data[1:], "big")
             self.publish(position_ms=None if value == 0xFFFFFFFF else value)
         elif data[0] == Event.TRACK_CHANGED and len(data) == 9:
+            if changed or data[1:] == b"\xff" * 8:
+                self.track_revision += 1
             if data[1:] == b"\xff" * 8:
                 self.metadata_revision += 1
-                self.metadata_dirty = False
+                self.metadata_dirty = self.metadata_uncertain = self.readable_metadata = False
                 self.publish(title="", artist="", album="", duration_ms=None, position_ms=None)
             else:
-                self.refresh_metadata()
+                if changed:
+                    self.publish(position_ms=None, duration_ms=None)
+                    if self.readable_status:
+                        self.schedule_status()
+                self.refresh_metadata(invalidate_on_failure=changed)
         elif data[0] in (Event.NOW_PLAYING_CONTENT_CHANGED, Event.ADDRESSED_PLAYER_CHANGED):
-            self.refresh_metadata()
+            if changed and data[0] == Event.ADDRESSED_PLAYER_CHANGED:
+                self.publish(control_session=uuid.uuid4().hex, controls=True, title="", artist="", album="",
+                             duration_ms=None, position_ms=None, playback_status="unknown")
+                self.schedule_status()
+            self.refresh_metadata(invalidate_on_failure=changed)
 
-    def refresh_metadata(self):
+    def refresh_metadata(self, *, invalidate_on_failure=False):
         self.metadata_revision += 1
         self.metadata_dirty = True
+        self.metadata_uncertain |= invalidate_on_failure
         if self.metadata_task is not None and not self.metadata_task.done():
             return
         async def refresh():
@@ -655,9 +748,24 @@ class Peer:
                     data = await self.request(request.pdu_id, bytes(request))
                     metadata = _metadata(data)
                     if revision == self.metadata_revision:
+                        # Some players provide duration only in GetPlayStatus.
+                        # Preserve it for the same item, never carry an old
+                        # clock into a different track discovered by polling.
+                        old_title = self.state["title"]
+                        if self.metadata_track_revision == self.track_revision and old_title and old_title != metadata["title"]:
+                            metadata["position_ms"] = None
+                        elif metadata["duration_ms"] is None and any(metadata[k] for k in ("title", "artist", "album")):
+                            metadata["duration_ms"] = self.state["duration_ms"]
+                        self.metadata_track_revision = self.track_revision
+                        self.readable_metadata = True
+                        self.metadata_uncertain = False
                         self.publish(**metadata)
                 except (AvrcpError, TimeoutError, ValueError):
-                    return
+                    if revision == self.metadata_revision:
+                        self.readable_metadata = False
+                        if self.metadata_uncertain:
+                            self.metadata_uncertain = False
+                            self.publish(title="", artist="", album="", duration_ms=None, position_ms=None)
         self.metadata_task = self.spawn(refresh())
 
 
@@ -774,8 +882,27 @@ class AvrcpManager:
             peer.unbind(channel)
             await peer._disconnect_channel(channel)
 
-    async def command(self, key, command):
+    async def command(self, key, command, *, control_session=None, permitted=None):
         peer = self.peers.get(key)
+        deadline = time.monotonic() + 1
+        def allowed():
+            if peer is None or self.peers.get(key) is not peer:
+                return False
+            if control_session is not None:
+                state = peer.state
+                if (time.monotonic() > deadline or state["control_session"] != control_session or
+                        not any(state[k] for k in ("title", "artist", "album"))):
+                    return False
+                controls = state["controls"]
+                if controls is not True and command not in (controls or []):
+                    return False
+                if command == "pause" and state["playback_status"] != "playing":
+                    return False
+                if command == "play" and state["playback_status"] not in ("paused", "stopped"):
+                    return False
+            return permitted is None or permitted()
+        if control_session is not None and not allowed():
+            return
         if peer is None or peer.channel is None:
             raise PeerDisconnected()
         if command == "play_pause":
@@ -784,11 +911,37 @@ class AvrcpManager:
             if peer.state["playback_status"] not in ("playing", "paused", "stopped"):
                 raise AvrcpError("peer playback state is unavailable")
             command = "pause" if peer.state["playback_status"] == "playing" else "play"
-        keys = {"play": Key.PLAY, "pause": Key.PAUSE, "stop": Key.STOP,
-                "next": Key.FORWARD, "previous": Key.BACKWARD}
-        if command not in keys:
+        if command not in MEDIA_KEYS:
             raise ValueError("unsupported media command")
-        await peer.press(keys[command])
+        session = peer.state["control_session"]
+        if control_session is not None:
+            if peer.pending_system_keys >= 3:
+                return
+            peer.pending_system_keys += 1
+        try:
+            sent = await peer.press(MEDIA_KEYS[command], allowed)
+        except KeyNotImplemented:
+            if peer.state["control_session"] == session:
+                controls = peer.state["controls"]
+                peer.publish(controls=[name for name in MEDIA_KEYS if name != command and
+                                       (controls is True or name in (controls or []))])
+            if control_session is not None:
+                return
+            raise
+        except (AvrcpError, TimeoutError):
+            if control_session is not None:
+                return  # OS input is best effort. Never replay it against another player.
+            raise
+        finally:
+            if control_session is not None:
+                peer.pending_system_keys -= 1
+        if not sent or peer.state["control_session"] != session:
+            return
+        if command in ("next", "previous") and Event.TRACK_CHANGED not in peer.supported_events:
+            peer.refresh_metadata(invalidate_on_failure=True)
+        if Event.PLAYBACK_STATUS_CHANGED not in peer.supported_events and peer.readable_status:
+            with contextlib.suppress(AvrcpError, TimeoutError, ValueError):
+                await peer.refresh_status()
 
     def set_volume(self, key, gain, *, notify=True):
         peer = self.peers.get(key)

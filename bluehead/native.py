@@ -156,10 +156,20 @@ async def scan_sources(platform_factory=WindowsPlayback, *, directory=None, stop
         if stop_key is not None and directory is not None:
             selected.discard(stop_key)
             save_source_choices(directory, selected)
-        return [dict(key=source_key(info.id), name=info.name, state='selected' if source_key(info.id) in selected else 'available',
-                     selected=source_key(info.id) in selected,
-                     windows_connected=getattr(info, 'windows_connected', None),
-                     detail='已配对 · 点击“接收此设备的音频”才为此设备准备媒体服务；Windows 配对保留。') for info in sources]
+        return [source_row(info, source_key(info.id) in selected) for info in sources]
+
+
+def source_row(info, selected, entry=None, problem=None):
+    if entry:
+        state, detail = entry.state, entry.detail
+    elif problem and selected:
+        state, detail = 'failed', problem
+    elif selected:
+        state, detail = 'selected', '已记住这台设备。点击“连接音频”开始接收，或停止接收此设备以取消选择。'
+    else:
+        state, detail = 'available', '点击“接收此设备的音频”，然后在这台设备上播放音乐或视频。'
+    return dict(key=source_key(info.id), name=info.name, state=state, selected=selected,
+                windows_connected=getattr(info, 'windows_connected', None), detail=detail)
 
 
 class WindowsControlActor:
@@ -260,7 +270,7 @@ class Playback:
     connection: object
     token: object = None
     state: str = 'listening'
-    detail: str = '等待设备发送声音'
+    detail: str = '已允许此设备发送声音。请在设备上播放，或点击“连接音频”。'
     opened: bool = False
 
 
@@ -274,18 +284,14 @@ class NativeReceiver:
         self.closed, self.loop, self.stop = False, None, None
         self.manual_disconnects, self.reconnect_keys = set(), selected_sources(self.directory)
         self.retry_counts = {}
+        self.problems = {}
         self.retry_waiters = set()
         # The old reconnect file included choices inferred from incoming
         # connections. It is deliberately not migrated into explicit consent.
 
     def snapshot(self):
-        rows = []
-        for key, info in self.sources.items():
-            entry = self.connections.get(key)
-            rows.append(dict(key=key, name=info.name, state=entry.state if entry else 'available',
-                             selected=key in self.reconnect_keys,
-                             windows_connected=getattr(info, 'windows_connected', None),
-                             detail=entry.detail if entry else '已配对 · 点击“接收此设备的音频”才交给 BlueHead。Windows 配对保留。'))
+        rows = [source_row(info, key in self.reconnect_keys, self.connections.get(key), self.problems.get(key))
+                for key, info in self.sources.items()]
         self.emit('shared_devices', devices=rows, running=not self.closed, scanning=False)
 
     def changed(self):
@@ -333,7 +339,7 @@ class NativeReceiver:
                 self.emit('device', key=key, state='已连接')
                 self.emit('name', key=key, name=self.sources[key].name)
         elif was_opened:
-            entry.state, entry.detail = 'listening', '音频已断开 · 可重新连接'
+            entry.state, entry.detail = 'listening', '音频已断开。点击“连接音频”重新接收，或在发送设备上连接这台电脑。'
             self.emit('device', key=key, state='已断开')
             if self.auto_reconnect and key not in self.manual_disconnects:
                 self.schedule_reconnect(key)
@@ -357,17 +363,23 @@ class NativeReceiver:
             if entry.opened:
                 self.emit('device', key=key, state='已断开')
 
-    async def enable(self, key):
+    async def enable(self, key, *, opening=False):
         if key in self.connections or key not in self.sources or self.closed:
             return self.connections.get(key)
         connection = self.platform.create(self.sources[key].id)
         if connection is None:
+            self.problems[key] = 'Windows 暂时无法接收这台设备的音频。请确认已配对并连接，再点“重试连接”。'
+            self.snapshot()
             return None
         entry = Playback(connection)
         self.connections[key] = entry
+        if opening:
+            entry.state, entry.detail = 'connecting', '正在连接音频…'
+            self.snapshot()
         try:
             self.subscribe(key, entry)
             await self.bounded(connection.start_async())
+            self.problems.pop(key, None)
             self.state_changed(key, entry)
             return entry
         except BaseException:
@@ -387,11 +399,15 @@ class NativeReceiver:
                     continue
                 try:
                     async with self.locks.setdefault(key, asyncio.Lock()):
+                        if key not in self.reconnect_keys or key in self.manual_disconnects:
+                            continue
                         await self.enable(key)  # accepts mobile connections; does not actively open
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     log.warning('Cannot enable Windows audio source', exc_info=True)
+                    self.problems[key] = 'Windows 音频服务暂未就绪。请检查蓝牙连接，再点“重试连接”。'
+                    self.snapshot()
                 if self.auto_reconnect and key not in self.manual_disconnects and key in self.reconnect_keys and not self.connections.get(key, Playback(None)).opened:
                     self.schedule_reconnect(key)
 
@@ -417,12 +433,13 @@ class NativeReceiver:
         if self.closed:
             return
         if key not in self.sources:
-            self.emit('shared_status', message='设备列表已变化，请点击“重新检测”后选择设备。')
+            self.emit('shared_status', message='设备列表已变化，请点击“重新检测”后选择设备。', running=True)
             return
         if retry and key not in self.reconnect_keys:
             return
         if not retry:
             self.remember(key)
+            self.retry_counts.pop(key, None)
         pending = self.operations.get(key)
         if pending and pending is not asyncio.current_task():
             if not retry and key in self.retry_waiters:
@@ -438,26 +455,30 @@ class NativeReceiver:
         self.manual_disconnects.discard(key)
         try:
             async with self.locks.setdefault(key, asyncio.Lock()):
+                if key not in self.reconnect_keys or key in self.manual_disconnects:
+                    return
                 if self.connections.get(key, Playback(None)).opened:
                     return
                 # A failed Open must never become an unretryable cached entry.
                 self.retire(key)
-                entry = await self.enable(key)
+                entry = await self.enable(key, opening=True)
                 if entry is None:
-                    self.emit('shared_status', message='此设备当前没有可用的媒体音频连接，请在 Windows 中检查配对。')
+                    if retry and self.operations.get(key) is current:
+                        self.operations.pop(key, None)
+                        self.schedule_reconnect(key)
                     return
-                entry.state, entry.detail = 'connecting', '正在连接音频…'
-                self.snapshot()
+                if entry.opened:
+                    return
                 result = await self.bounded(entry.connection.open_async())
                 status = int(result.status)
-                if status == 0:
+                if status == 0 or int(entry.connection.state) == 1:
                     self.state_changed(key, entry)
                     if not entry.opened:
-                        entry.state, entry.detail = 'listening', '连接请求已接受 · 等待设备打开音频'
+                        entry.state, entry.detail = 'listening', '等待设备发送声音。请在设备上播放，仍无声时点击“连接音频”。'
                 else:
-                    detail = {1: '连接超时，请确认设备已开启蓝牙后重试',
-                              2: 'Windows 暂未允许连接，请检查系统蓝牙与设备配对',
-                              3: '音频连接未成功，可点击“连接音频”重试'}.get(status, '音频连接未成功，请重试')
+                    detail = {1: '连接超时。请确认设备已开启蓝牙，再点“重试连接”。',
+                              2: 'Windows 暂未允许连接。请在“Windows 蓝牙设置”中检查配对，再点“重试连接”。'
+                              }.get(status, '音频未连接。请确认设备在附近，再点“重试连接”。')
                     entry.state, entry.detail = 'failed', detail
                     log.warning('Windows audio Open failed: source=%s status=%d extended_error=%s',
                                 key, status, getattr(result, 'extended_error', None))
@@ -468,7 +489,7 @@ class NativeReceiver:
         except Exception:
             log.warning('Windows audio connection failed: source=%s', key, exc_info=True)
             self.retire(key)
-            self.emit('shared_status', message='Windows 音频连接暂未响应，请重新检测后再连接。')
+            self.problems[key] = 'Windows 音频连接暂未响应。请检查设备连接，再点“重试连接”。'
             self.snapshot()
         finally:
             if self.operations.get(key) is current:
@@ -487,6 +508,8 @@ class NativeReceiver:
             await asyncio.gather(task, return_exceptions=True)
         async with self.locks.setdefault(key, asyncio.Lock()):
             self.retire(key)
+            self.problems.pop(key, None)
+            self.retry_counts.pop(key, None)
         self.snapshot()
 
     async def run(self, stop):
@@ -514,7 +537,7 @@ class NativeReceiver:
                         break
                     except Exception:
                         log.warning('Windows audio discovery temporarily failed', exc_info=True)
-                        self.emit('shared_status', message='正在重新检测 Windows 蓝牙设备…')
+                        self.emit('shared_status', message='Windows 暂未返回设备列表。稍后会自动重试，也可点击“重新检测”。', running=True)
                     changed, stopped = asyncio.create_task(self.refresh_event.wait()), asyncio.create_task(stop.wait())
                     try:
                         await asyncio.wait((changed, stopped), timeout=15, return_when=asyncio.FIRST_COMPLETED)

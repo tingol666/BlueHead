@@ -1,7 +1,7 @@
 """Build the native USB/audio runtime from pinned local dependencies."""
 import argparse
 from pathlib import Path
-from native_build import compiler as find_compiler, includes
+from native_build import compiler as find_compiler, includes, source_prefix_flags
 from firmware_assets import verify as verify_firmware
 import hashlib
 import json
@@ -66,6 +66,7 @@ subprocess.run([
     compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-municode",
     "-static", "-static-libgcc", "-static-libstdc++", "-Wl,--no-insert-timestamp", "-s",
     *includes(vendor, BUILD),
+    *source_prefix_flags(),
     str(ROOT / "native/runtime/runtime_main.cpp"), str(BUILD / "runtime.o"),
     "-o", str(output),
     "-ladvapi32", "-lavrt", "-lole32", "-lbcrypt", "-lwinhttp", "-lcrypt32",

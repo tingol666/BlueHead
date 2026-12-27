@@ -73,6 +73,7 @@ namespace bh {
   X(bh_capture_push, int, (void *, const float *, uint32_t)) \
   X(bh_capture_read, int, (void *, int16_t *, uint32_t)) \
   X(bh_capture_read_f32, int, (void *, float *, uint32_t)) \
+  X(bh_capture_reset, void, (void *)) \
   X(bh_capture_clock, int, (void *, uint64_t *, uint64_t *)) \
   X(bh_mix_master_value, float, (void *))
 #define DEVICE_APIS(X) \
@@ -93,6 +94,7 @@ namespace bh {
   X( bh_device_stats, int, (BhAudioDevice *, BhDeviceStats *)) \
   X(bh_device_read, int, (BhAudioDevice *, int16_t *, uint32_t)) \
   X(bh_device_read_f32, int, (BhAudioDevice *, float *, uint32_t)) \
+  X(bh_device_capture_block, void, (BhAudioDevice *, int)) \
   X(bh_device_clock, int, (BhAudioDevice *, uint64_t *, uint64_t *)) \
   X(bh_device_ready_event, void, (BhAudioDevice *, void *))
 #define VOICE_APIS(X) \
@@ -106,6 +108,7 @@ namespace bh {
   X(bh_voice_destroy, void, (bh_voice *)) \
   X( bh_voice_encode, int, (bh_voice *, const int16_t *, uint32_t, uint8_t *, uint32_t)) \
   X(bh_voice_encode_f32, int, (bh_voice *, const float *, uint32_t, uint8_t *, uint32_t)) \
+  X(bh_voice_clear_tx_history, int, (bh_voice *)) \
   X(bh_voice_push_rx, int, (bh_voice *, const uint8_t *, uint32_t, uint32_t)) \
   X(bh_voice_read_pcm, uint32_t, (bh_voice *, int16_t *, uint32_t)) \
   X(bh_voice_read_f32, uint32_t, (bh_voice *, float *, uint32_t)) \
@@ -117,6 +120,7 @@ namespace bh {
   X(bh_loop_open_endpoint, void *, (const wchar_t *, DWORD *)) \
   X(bh_loop_open, void *, (DWORD, DWORD *)) \
   X(bh_loop_read, int, (void *, float *, UINT)) \
+  X(bh_loop_capture_block, void, (void *, int)) \
   X(bh_loop_error, DWORD, (void *)) \
   X(bh_loop_clock, int, (void *, uint64_t *, uint64_t *)) \
   X(bh_loop_close, int, (void *)) \

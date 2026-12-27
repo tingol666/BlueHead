@@ -115,13 +115,19 @@ internal static partial class Program
         window.ApplyDriverInventory([]);
         Event("""{"event":"inventory","adapters":[],"audio":[]}""");
         checks["first_use_exposes_bluetooth_setup_on_home"] = window.SetupCard.IsVisible && window.NeedsBluetoothSetup && Equals(window.StartButton.Content, "打开蓝牙驱动设置") && !window.EmptyState.IsVisible;
+        var testFolder = Path.Combine(folder, "desktop-preferences");
+        MainWindow.StoreDesktopPreferences(testFolder, new UiSettings { Tray = false, AutoStart = true });
+        MainWindow.StoreDesktopPreferences(testFolder, new UiSettings { Tray = true, WindowsMediaKeys = false });
+        checks["desktop_preferences_are_replaced_without_temporary_files"] = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(Path.Combine(testFolder, "desktop.json"))) is { Tray: true, AutoStart: false, WindowsMediaKeys: false } && Directory.GetFiles(testFolder, "*.tmp").Length == 0;
+        checks["startup_entry_belongs_to_this_copy_only"] = MainWindow.OwnsStartup(FrameworkCompat.QuoteArgument(FrameworkCompat.ProcessPath) + " --tray") && !MainWindow.OwnsStartup("\"another copy\\BlueHead.exe\" --tray") && !MainWindow.OwnsStartup(null);
         Capture(window, Path.Combine(folder, "first-use.png"));
         Event("""{"event":"inventory","adapters":[{"transport":"usb:1234:abcd#0","name":"USB Bluetooth（示例）"}],"audio":[{"index":1,"name":"电脑耳机（界面示例）","max_output_channels":2,"max_input_channels":0},{"index":2,"name":"麦克风（界面示例）","max_output_channels":0,"max_input_channels":1}]}""");
         checks["prepared_adapter_shows_start_and_pairing"] = !window.SetupCard.IsVisible && !window.NeedsBluetoothSetup && window.EmptyState.IsVisible && Equals(window.StartButton.Content, "开始接收");
         var restartAdapter = new DriverDevice(@"USB\VID_1234&PID_ABCD\offline", "USB Bluetooth（示例）", "WinUSB", "offline.inf", "", false, false) { RebootRequired = true };
         window.ApplyDriverInventory([restartAdapter]); Pump();
-        checks["pending_restart_is_visible_on_home"] = window.AdapterNeedsRestart && window.SetupCard.IsVisible && window.StatusTitle.Text == "待恢复" && Equals(window.StartButton.Content, "修复蓝牙");
-        checks["pending_driver_is_not_shown_as_healthy_or_immediate_reboot"] = window.DriverStateTitle.Text.Contains("尚未生效") && window.DriverStatus.Text.Contains("修复专用蓝牙") && !window.DriverStatus.Text.Contains("请重启电脑") && !window.DriverInstallButton.IsEnabled && !window.OriginalBootstrapButton.IsEnabled;
+        checks["pending_restart_is_visible_on_home"] = window.AdapterNeedsRestart && window.SetupCard.IsVisible && window.StatusTitle.Text == "待恢复" && Equals(window.StartButton.Content, "打开蓝牙驱动设置");
+        checks["pending_driver_is_not_shown_as_healthy_or_immediate_reboot"] = window.DriverStateTitle.Text.Contains("尚未生效") && window.DriverStatus.Text.Contains("备份") && !window.DriverStatus.Text.Contains("请重启电脑") && !window.DriverInstallButton.IsEnabled && !window.OriginalBootstrapButton.IsEnabled;
+        checks["pending_without_backup_explains_recovery_without_disabled_action"] = window.SetupDescription.Text.Contains("厂商提供") && !window.SetupDescription.Text.Contains("修复专用蓝牙") && !window.ModeStatusButton.IsVisible;
         checks["restart_card_hides_redundant_setup_benefits"] = window.SetupBenefits.Visibility == Visibility.Collapsed;
         window.StartButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); Pump();
         checks["pending_restart_start_button_does_not_start_receiver"] = !window.SelfTestCommands.Any(command => command.Text("command") == "start");
@@ -276,7 +282,7 @@ internal static partial class Program
         Event("""{"event":"call","key":"demo-phone","state":"通话中","phase":"active"}""");
         checks["active_call_actions"] = !window.State.Devices[0].CanAnswer && window.State.Devices[0].CanHangup;
         Event("""{"event":"telemetry","audio":{},"devices":[{"key":"demo-phone","media":{"codec":"aptx_hd","rate":48000,"bitrate":576000,"packets_per_second":100,"playing":true,"buffer_ms":60,"recoveries":2},"call":{}}]}""");
-        checks["live_media_protocol_rate_measured_bitrate"] = window.State.Devices[0].MediaDescription.Contains("aptX HD") && window.State.Devices[0].MediaDescription.Contains("576 kb/s") && window.State.Devices[0].LiveDetails.Contains("重同步 2");
+        checks["live_media_protocol_rate_measured_bitrate"] = window.State.Devices[0].MediaDescription.Contains("aptX HD") && window.State.Devices[0].MediaDescription.Contains("576 kb/s") && window.State.Devices[0].LiveDetails.Contains("解码恢复 2") && !window.State.Devices[0].LiveDetails.Contains("重同步 2");
         checks["native_rate_details_show_reported_rate"] = window.State.Devices[0].LiveDetails.Contains("100 包/s") && window.State.Devices[0].LiveDetails.Contains("实际缓冲 60 ms");
         Event("""{"event":"telemetry","audio":{},"devices":[{"key":"demo-phone","media":{"codec":"aac","rate":48000,"playing":true},"call":{}}]}""");
         checks["unavailable_counters_are_not_fabricated_as_zero"] = !window.State.Devices[0].LiveDetails.Contains("包/s") && !window.State.Devices[0].LiveDetails.Contains("实际缓冲");
@@ -416,25 +422,68 @@ internal static partial class Program
         window.ShowPage("home"); Pump();
         checks["basic_mode_explains_exact_computer_and_mobile_steps"] = window.HomeNextStep.Text.Contains("电脑") && window.HomeNextStep.Text.Contains("Windows 蓝牙设置") && window.HomeNextStep.Text.Contains("选择设备") && window.HomeNextStep.Text.Contains("接收此设备的音频") && window.HomeNextStep.Text.Contains("自动开始接收") && window.HomeNextStep.Text.Contains("播放音乐或视频");
         checks["basic_mode_has_direct_windows_pairing_action"] = window.HomePairButton.IsVisible;
+        checks["shared_empty_has_one_visible_guide_and_no_blank_action"] =
+            window.SharedNextStep.IsVisible && window.SharedNextStep.Text == window.HomeNextStep.Text &&
+            !window.HomeNextStep.IsVisible && !window.HomeUsageNotice.IsVisible && window.SharedPlaceholder.IsVisible &&
+            !window.SharedSourcePicker.IsEnabled && !window.SharedConnectButton.IsVisible;
         checks["basic_mode_keeps_only_applicable_audio_controls"] = window.SharedAudioFooter.IsVisible && window.DedicatedAudioFooter.Visibility == Visibility.Collapsed && window.MediaProfileCard.Visibility == Visibility.Collapsed;
         checks["windows_managed_settings_disabled_in_shared_mode"] = !window.NameEntry.IsEnabled && !window.CallsToggle.IsEnabled && !window.CodecPicker.IsEnabled;
         checks["shared_mode_does_not_advertise_dedicated_voice_negotiation"] = window.VoiceCodecHint.Text.Contains("不提供蓝牙语音") && !window.VoiceCodecHint.Text.Contains("自动协商");
+        window.ShowPage("settings"); Pump();
+        checks["shared_reconnect_is_findable_and_media_keys_are_dedicated"] =
+            window.AutoReconnectToggle.IsVisible && window.AutoReconnectToggle.IsEnabled &&
+            window.AutoReconnectHelp.Text.Contains("已记住") && !window.WindowsMediaKeysToggle.IsVisible &&
+            window.SettingsIntro.Text.Contains("Windows");
+        Capture(window, Path.Combine(folder, "shared-settings.png"));
+        window.ShowPage("home"); Pump();
         Capture(window, Path.Combine(folder, "shared-mode.png"));
         Event("""{"event":"shared_devices","running":false,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"state":"available","detail":"Windows 已连接 · 可接收此设备的音频"},{"key":"windows:222222222222222222222222","name":"同名设备","windows_connected":true,"state":"available","detail":"Windows 已连接 · 可接收此设备的音频"}]}"""); Pump();
         checks["shared_mode_lists_paired_sources_by_identity_not_name"] = window.SharedPlaybackPanel.IsVisible && window.SharedSourcePicker.Items.Count == 2 && window.SharedConnectButton.IsEnabled;
+        checks["shared_duplicate_names_can_be_told_apart"] =
+            window.SharedSourcePicker.Items[0].ToString() != window.SharedSourcePicker.Items[1].ToString() &&
+            window.SharedPlaybackHint.Text.Contains("同名") && !window.SharedPlaceholder.IsVisible;
+        window.SharedSourcePicker.SelectedIndex = 1; Pump();
+        Event("""{"event":"shared_devices","running":false,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"state":"available"}]}"""); Pump();
+        checks["shared_refresh_never_redirects_a_selection_to_another_device"] =
+            window.SharedSourcePicker.SelectedItem == null && !window.SharedConnectButton.IsEnabled &&
+            window.SharedPlaceholder.IsVisible && window.SharedNextStep.Text.Contains("重新选择");
+        Event("""{"event":"shared_devices","running":false,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"state":"available"},{"key":"windows:222222222222222222222222","name":"同名设备","windows_connected":true,"state":"available"}]}"""); Pump();
+        checks["shared_reappearing_choice_keeps_identity_without_starting_audio"] =
+            window.SharedSourcePicker.SelectedItem is SharedSource { Key: "windows:222222222222222222222222" } && window.SharedConnectButton.IsEnabled;
+        window.SharedSourcePicker.SelectedIndex = 0; Pump();
         Click(window.SharedConnectButton);
         checks["stopped_shared_connect_starts_receiver_before_opening_audio"] = window.SelfTestCommands.Last().Text("command") == "start";
+        checks["awaiting_windows_audio_service_blocks_duplicate_opens"] = !window.SharedConnectButton.IsEnabled && !window.SharedSourcePicker.IsEnabled;
+        Event("""{"event":"shared_status","running":true,"message":"稍后会自动重试"}""");
+        Event("""{"event":"shared_status","running":false,"message":"已过期"}""");
+        checks["transient_discovery_and_stale_status_preserve_explicit_device_choice"] =
+            window.SharedPlaybackHint.Text.Contains("自动重试") && !window.SharedConnectButton.IsEnabled &&
+            !window.AutoReconnectToggle.IsEnabled;
         Event("""{"event":"shared_ready"}""");
         checks["shared_connection_button_opens_only_selected_source"] = window.SelfTestCommands.Last().Text("command") == "device_action" && window.SelfTestCommands.Last().Text("action") == "shared_connect" && window.SelfTestCommands.Last().Text("key") == "windows:111111111111111111111111";
+        var afterOpen = window.SelfTestCommands.Count;
+        Event("""{"event":"shared_ready"}""");
+        checks["repeated_ready_cannot_reissue_connect"] = window.SelfTestCommands.Count == afterOpen;
         Event("""{"event":"shared_devices","running":true,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"selected":true,"state":"connected","detail":"音频已连接"}]}""");
-        checks["shared_button_explains_disconnect_when_opened"] = Equals(window.SharedConnectButton.Content, "停止接收此设备");
+        checks["shared_button_explains_disconnect_when_opened"] = Equals(window.SharedConnectButton.Content, "停止接收此设备") && window.StatusTitle.Text == "音频已连接";
         Click(window.SharedConnectButton);
         checks["shared_disconnect_is_a_real_device_operation"] = window.SelfTestCommands.Last().Text("action") == "disconnect";
+        Event("""{"event":"shared_devices","running":true,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"selected":true,"state":"failed","detail":"请点击重试连接。"}]}""");
+        checks["failed_windows_audio_service_opens_retry_and_separate_stop"] = window.SharedStopButton.IsVisible && Equals(window.SharedConnectButton.Content, "重试连接") && window.HomeNextStep.Text.Contains("重试连接");
+        Event("""{"event":"status","message":"已就绪：等待连接"}""");
+        checks["service_readiness_never_masks_failed_audio_connection"] =
+            window.StatusTitle.Text == "连接未成功" && window.StatusDot.Fill == System.Windows.Media.Brushes.DarkOrange &&
+            window.SharedPlaybackHint.Text.Contains("保留 Windows 配对");
+        Capture(window, Path.Combine(folder, "shared-audio-retry.png"));
+        Click(window.SharedConnectButton);
+        checks["retry_does_not_disconnect_a_remembered_windows_source"] = window.SelfTestCommands.Last().Text("action") == "shared_connect";
         Event("""{"event":"shared_devices","running":true,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"selected":false,"state":"available","detail":"尚未交给 BlueHead"}]}""");
         Event("""{"event":"shared_devices","running":false,"devices":[]}""");
         checks["late_stopped_scan_cannot_erase_live_shared_sources"] = window.SharedSourcePicker.Items.Count == 1;
         Event("""{"event":"stopped"}"""); Pump();
         checks["stopped_shared_session_resets_stale_connected_button"] = Equals(window.SharedConnectButton.Content, "接收此设备的音频");
+        Event("""{"event":"shared_devices","running":true,"devices":[{"key":"windows:111111111111111111111111","name":"同名设备","windows_connected":true,"selected":true,"state":"connected","detail":"音频已连接"}]}""");
+        checks["late_running_scan_does_not_resurrect_stopped_service"] = Equals(window.SharedConnectButton.Content, "接收此设备的音频");
         Capture(window, Path.Combine(folder, "shared-device-picker.png"));
         Click(window.HomePairButton);
         checks["basic_pairing_button_opens_windows_bluetooth"] = window.SelfTestExternalLinks.Last() == "ms-settings:bluetooth";
@@ -529,7 +578,14 @@ internal static partial class Program
         checks["firmware_failure_has_home_driver_action"] = window.NeedsBluetoothSetup && window.SetupCard.IsVisible && window.NoticeAction.IsVisible;
         Click(window.NoticeAction);
         checks["firmware_actions_only_appear_when_needed"] = window.ControllerPreparation.IsVisible && window.AcquireFirmwareButton.IsEnabled && window.ImportFirmwareButton.IsEnabled;
+        window.ControllerPreparation.IsExpanded = true;
+        window.ControllerPreparation.BringIntoView(); Pump();
         Capture(window, Path.Combine(folder, "firmware-required-adapter.png"));
+        var beforeFirmwareReturn = window.SelfTestCommands.Count;
+        Click(window.RetryControllerButton); Pump();
+        checks["firmware_return_targets_audio_center_without_automatically_starting"] =
+            window.StartButton.IsVisible && window.CurrentControllerGuide == null &&
+            !window.SelfTestCommands.Skip(beforeFirmwareReturn).Any(c => c.Text("command") == "start");
         Event("""{"event":"controller_capabilities","voice_transport":true}""");
         window.ShowPage("home"); Click(window.StartButton);
         Event("""{"event":"starting"}""");
@@ -547,6 +603,7 @@ internal static partial class Program
         Click(window.NoticeAction);
         checks["fault_page_offers_named_repair_action_without_background_uac"] = window.AdaptersPage.IsVisible && window.OriginalBootstrapButton.IsVisible && window.OriginalBootstrapButton.IsEnabled && window.SelfTestDriverOperations.Count == previousDriverOperations;
         checks["fault_page_hides_unneeded_firmware_download"] = window.ControllerPreparation.Visibility == Visibility.Collapsed && window.DriverInstallButton.Visibility == Visibility.Collapsed;
+        checks["controller_fault_retires_previous_success_notice"] = string.IsNullOrEmpty(window.DriverResult.Text) && !window.HomeUsageNotice.IsVisible && window.DriverStateTitle.Foreground.ToString() == "#FFA73545";
         Capture(window, Path.Combine(folder, "controller-recovery.png"));
         window.SelfTestDriverRunner = (_, _) => Task.FromException<(int, DriverRecord?)>(new System.ComponentModel.Win32Exception(1223));
         Click(window.OriginalBootstrapButton);

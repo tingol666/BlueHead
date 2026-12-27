@@ -65,6 +65,8 @@ BH_DEVICE_API uint64_t bh_device_timing(BhAudioDevice *device, int field);
 BH_DEVICE_API int bh_device_read(BhAudioDevice *device, int16_t *output, uint32_t capacity);
 /* Normalized mono float PCM; same single-consumer queue as bh_device_read. */
 BH_DEVICE_API int bh_device_read_f32(BhAudioDevice *device, float *output, uint32_t capacity);
+/* Called by the capture consumer, serialized with its reads. */
+BH_DEVICE_API void bh_device_capture_block(BhAudioDevice *device, int blocked);
 BH_DEVICE_API int bh_device_clock(BhAudioDevice *device, uint64_t *position, uint64_t *arrival);
 /* In-memory callback harness. Never initializes miniaudio or opens audio devices. */
 BH_DEVICE_API BhAudioDevice *bh_device_offline(BhDeviceContext *context, uint32_t direction,

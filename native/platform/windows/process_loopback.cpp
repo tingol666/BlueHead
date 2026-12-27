@@ -73,6 +73,7 @@ struct Capture {
   DWORD pid;
   wchar_t endpoint[512] = {};
   UINT read = 0, frames = 0;
+  bool blocked = false, skip_partial = false;
   unsigned long long received = 0, dropped = 0, clock_position = 0, clock_arrival = 0;
   float pcm[CAPACITY] = {};
 };
@@ -199,7 +200,8 @@ initialize:
         c->dropped += c->frames;
         c->read = c->frames = 0;
       }
-      const float *data = reinterpret_cast<const float *>(bytes);
+      const float *data = c->blocked || c->skip_partial ? nullptr : reinterpret_cast<const float *>(bytes);
+      c->skip_partial = false;
       for (UINT i = 0; i < frames; i++) {
         float value = (flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data
                           ? 0
@@ -312,6 +314,14 @@ API Capture *bh_loop_open(DWORD excluded_pid, DWORD *error) {
 // actor must isolate it from every BlueHead render route before publishing PCM.
 API Capture *bh_loop_open_endpoint(const wchar_t *endpoint, DWORD *error) {
   return endpoint ? open_capture(0, endpoint, error) : nullptr;
+}
+API void bh_loop_capture_block(Capture *c, int blocked) {
+  if (!c) return;
+  AcquireSRWLockExclusive(&c->lock);
+  c->blocked = !!blocked;
+  c->skip_partial = !blocked;
+  c->read = c->frames = 0;
+  ReleaseSRWLockExclusive(&c->lock);
 }
 API int bh_loop_read(Capture *c, float *out, UINT count) {
   if (!c || !out || count > CAPACITY)

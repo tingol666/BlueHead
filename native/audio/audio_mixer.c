@@ -35,6 +35,7 @@ typedef struct {
   atomic_uint active, readers, gain, enabled, connected, epoch, drift_view;
   atomic_uint source_rate;
   atomic_ullong lifetime_revision;
+  uint64_t slot_id; /* constant while published, even across a pause */
   unsigned reserved; /* lifecycle-owned source-slot reservation during add */
   atomic_uint history_need;
   uint32_t target, maximum, capacity;
@@ -50,6 +51,9 @@ typedef struct {
   atomic_ullong expired, presentation, deadline_searches, recovery_discarded, invalid_samples;
   atomic_ullong concealed, concealed_silence, merged, rebuffers, expanded, accelerated;
   atomic_ullong fence_reanchors;
+  /* Whole source-frame obligations, separated from actual discarded PCM.
+   * Written only on a missed deadline or its settlement, never per sample. */
+  atomic_ullong deadline_due, deadline_fenced, deadline_reserved;
   atomic_ullong repair_boundaries, repair_windows, repair_frames;
   /* Absolute PCM end position of the last published repair tag. This is only
    * a fast-path hint: metadata still belongs to the same write/read/epoch. */
@@ -61,10 +65,14 @@ typedef struct {
   float repair_tail[2];
   uint64_t last_arrival;
   uint32_t previous_frames, adaptive_target, starve_frames, deficit_frames;
+  int capture_blocked; /* producer lock only, never touched by the render reader */
+  atomic_ullong capture_zero_end;
   double jitter_peak, adaptive_decay;
   BhContinuity continuity;
   BhSourceQuality quality;
   BhAudioArrival arrival;
+  BhMediaCadence cadence;
+  atomic_uint interval_view;
   BhAudioClock clock;
   double deadline_debt;
   /* Render-only state. */
@@ -77,7 +85,16 @@ typedef struct {
   int buffering, recover_late;
   double phase, drift;
 } Input;
+static void reset_cadence(Input *s) {
+  memset(&s->cadence, 0, sizeof(s->cadence));
+  atomic_store(&s->interval_view, 0);
+}
 typedef struct MixRoute MixRoute;
+typedef struct {
+  uint64_t slot;
+  double last[2];
+  uint32_t left;
+} BhSpeakerEdge;
 struct MixRoute {
   struct Mixer *owner;
   MixRoute *next;
@@ -86,6 +103,8 @@ struct MixRoute {
   float repair_weight[REPAIR_MAX_FRAMES];
   double attack, release;
   BhRateKernel *kernel[INPUTS];
+  int speakers;
+  BhSpeakerEdge edges[INPUTS+1];
 };
 typedef struct Mixer {
   CRITICAL_SECTION lifecycle;
@@ -241,6 +260,12 @@ static MixRoute *route_create(Mixer *m, uint32_t rate, int internal) {
   return route;
 }
 API MixRoute *bh_mix_route_create(Mixer *m, uint32_t rate) { return route_create(m, rate, 0); }
+/* Only an actual playback renderer opts in. Capture / call uplink routes and
+ * the low-level mixer keep sample-immediate silence on every hard boundary. */
+void bh_mix_speaker_reset(MixRoute *route) {
+  memset(route->edges, 0, sizeof(route->edges));
+  route->speakers = 1;
+}
 /* Stop/join the endpoint callback before retiring its route. The route retains
  * its mixer storage even when an exception closes the external owner first. */
 API void bh_mix_route_free(MixRoute *route) {
@@ -347,6 +372,7 @@ API Mixer *bh_mix_create(void) {
     atomic_init(&s->read, 0);
     atomic_init(&s->write, 0);
     atomic_init(&s->trim, 0);
+    atomic_init(&s->capture_zero_end, 0);
     atomic_init(&s->dropped, 0);
     atomic_init(&s->underruns, 0);
     atomic_init(&s->prefill, 0);
@@ -366,6 +392,7 @@ API Mixer *bh_mix_create(void) {
     atomic_init(&s->continuity_max, 0);
     atomic_init(&s->target_view, 0);
     atomic_init(&s->jitter_view, 0);
+    atomic_init(&s->interval_view, 0);
     atomic_init(&s->gap_owner, BHT_GENERIC);
     atomic_init(&s->consumer_ready, 0);
     atomic_init(&s->consumer_epoch, 0);
@@ -385,6 +412,9 @@ API Mixer *bh_mix_create(void) {
     atomic_init(&s->expanded, 0);
     atomic_init(&s->accelerated, 0);
     atomic_init(&s->fence_reanchors, 0);
+    atomic_init(&s->deadline_due, 0);
+    atomic_init(&s->deadline_fenced, 0);
+    atomic_init(&s->deadline_reserved, 0);
     atomic_init(&s->repair_boundaries,0);atomic_init(&s->repair_windows,0);atomic_init(&s->repair_frames,0);
     atomic_init(&s->repair_highwater,0);
     s->last_fence = UINT64_MAX;
@@ -461,6 +491,7 @@ static int add_source(Mixer *m, uint32_t target, uint32_t maximum) {
   atomic_store(&s->read, 0);
   atomic_store(&s->write, 0);
   atomic_store(&s->trim, 0);
+  atomic_store(&s->capture_zero_end, 0);
   atomic_store(&s->dropped, 0);
   atomic_store(&s->underruns, 0);
   atomic_store(&s->prefill, 0);
@@ -482,6 +513,7 @@ static int add_source(Mixer *m, uint32_t target, uint32_t maximum) {
   s->phase = s->drift = 0;
   bht_clock_reset(&s->clock, target);
   memset(&s->arrival, 0, sizeof(s->arrival));
+  reset_cadence(s);
   s->deadline_debt = 0;
   atomic_store(&s->gap_owner, BHT_GENERIC);
   atomic_store(&s->consumer_ready, 0);
@@ -505,17 +537,21 @@ static int add_source(Mixer *m, uint32_t target, uint32_t maximum) {
   atomic_store(&s->expanded, 0);
   atomic_store(&s->accelerated, 0);
   atomic_store(&s->fence_reanchors, 0);
+  atomic_store(&s->deadline_due, 0);
+  atomic_store(&s->deadline_fenced, 0);
+  atomic_store(&s->deadline_reserved, 0);
   atomic_store(&s->repair_boundaries,0);atomic_store(&s->repair_windows,0);atomic_store(&s->repair_frames,0);
   s->last_fence = UINT64_MAX;
   s->repair_checked=0;s->repair_remaining=s->repair_total=s->repair_waiting=0;
   atomic_store(&s->repair_highwater,0);
   s->last_arrival = 0;
   s->previous_frames = s->adaptive_target = s->adaptive_decay = 0;
+  s->capture_blocked = 0;
   s->starve_frames = s->deficit_frames = 0;
   s->jitter_peak = 0;
   bhc_reset(&s->continuity);
   memset(&s->quality, 0, sizeof(s->quality));
-  atomic_fetch_add(&s->lifetime_revision,1);
+  s->slot_id = atomic_fetch_add(&s->lifetime_revision,1) + 1;
   s->reserved=0;
   atomic_store(&s->active, 1);
   LeaveCriticalSection(&s->producer);
@@ -545,20 +581,36 @@ API void bh_mix_remove(Mixer *m, int index) {
   LeaveCriticalSection(&s->producer);
   LeaveCriticalSection(&m->lifecycle);
 }
-API void bh_mix_clear(Mixer *m, int index) {
-  if (!m || index < 0 || index >= INPUTS)
-    return;
-  Input *s = &m->input[index];
-  EnterCriticalSection(&s->producer);
+static void retire_pcm(Input *s) {
   atomic_store(&s->trim, atomic_load(&s->write));
   s->last_arrival = 0;
   s->previous_frames = 0;
   s->jitter_peak = 0;
   memset(&s->arrival, 0, sizeof(s->arrival));
+  reset_cadence(s);
   atomic_store(&s->jitter_view, 0);
   atomic_fetch_add(&s->epoch, 1);
-  atomic_fetch_add(&s->lifetime_revision,1);
   atomic_store(&s->consumer_ready, 0);
+}
+API void bh_mix_clear(Mixer *m, int index) {
+  if (!m || index < 0 || index >= INPUTS)
+    return;
+  Input *s = &m->input[index];
+  EnterCriticalSection(&s->producer);
+  retire_pcm(s);
+  atomic_fetch_add(&s->lifetime_revision,1);
+  LeaveCriticalSection(&s->producer);
+}
+/* A privacy boundary retires audio, not the device or a staged format swap.
+ * Subsequent writes preserve clock progress with zeros at the original rate. */
+void bh_mix_capture_block(Mixer *m, int index, int blocked) {
+  if (!m || index < 0 || index >= INPUTS) return;
+  Input *s = &m->input[index];
+  EnterCriticalSection(&s->producer);
+  if (blocked && !s->capture_blocked) retire_pcm(s);
+  if (!blocked && s->capture_blocked)
+    atomic_store(&s->capture_zero_end, atomic_load(&s->write));
+  s->capture_blocked = !!blocked;
   LeaveCriticalSection(&s->producer);
 }
 API void bh_mix_gain(Mixer *m, int index, float gain) {
@@ -649,7 +701,7 @@ static void write_timed(Mixer *m, int index, const float *pcm, uint32_t frames, 
   for (uint32_t i = 0; i < frames; i++) {
     uint32_t frame = (at + i) % s->capacity;
     for (int ch = 0; ch < 2; ch++) {
-      float value = pcm[mono ? i : i * 2 + ch];
+      float value = s->capture_blocked ? 0.0f : pcm[mono ? i : i * 2 + ch];
       /* More than 24 dB above normalized full scale is outside the supported
        * input domain, not normal 0–200% gain. Reject it before it can drive
        * the shared limiter or poison an interpolation/filter history. */
@@ -710,7 +762,11 @@ API void bh_mix_write_f32_mono_fenced(Mixer *m, int index, const float *pcm,
 API int bh_mix_timeline(Mixer *m, int index, int owner) {
   if (!m || index < 0 || index >= INPUTS || owner < BHT_GENERIC || owner > BHT_CAPTURE)
     return -1;
-  atomic_store_explicit(&m->input[index].gap_owner, owner, memory_order_release);
+  Input *s = &m->input[index];
+  EnterCriticalSection(&s->producer);
+  if (atomic_exchange(&s->gap_owner, (unsigned)owner) != (unsigned)owner)
+    reset_cadence(s);
+  LeaveCriticalSection(&s->producer);
   return 0;
 }
 /* Control-only budget update, while the stream consumer is stopped. Keep
@@ -738,6 +794,7 @@ API void bh_mix_observe(Mixer *m, int index, uint64_t position, uint64_t arrival
     return;
   Input *s = &m->input[index];
   EnterCriticalSection(&s->producer);
+  reset_cadence(s);
   double jitter = bht_arrival(&s->arrival, position, arrival, m->qpc_frequency.QuadPart);
   atomic_store_explicit(&s->jitter_view,
                         (unsigned)(jitter * atomic_load(&s->source_rate) / BHT_RATE),
@@ -749,6 +806,14 @@ API void bh_mix_observe_confident(Mixer *m, int index, uint64_t position,
   if (!m || index<0 || index>=INPUTS) return;
   Input *s=&m->input[index];
   EnterCriticalSection(&s->producer);
+  if (atomic_load(&s->gap_owner) == BHT_MEDIA) {
+    bht_cadence(&s->cadence, &s->arrival, position, arrival,
+                m->qpc_frequency.QuadPart, uncertain);
+    atomic_store_explicit(&s->interval_view,
+        (s->cadence.stable || s->cadence.render_grace)
+            ? (unsigned)bht_scale(s->cadence.unit, BHT_RATE, atomic_load(&s->source_rate)) : 0,
+        memory_order_release);
+  }
   double jitter=bht_arrival_confident(&s->arrival,position,arrival,
                                      m->qpc_frequency.QuadPart,uncertain);
   atomic_store_explicit(&s->jitter_view,
@@ -778,6 +843,19 @@ API void bh_mix_gap_budget(Mixer *m, int index, uint32_t rate, uint64_t arrival,
       uint64_t used=elapsed*rate/m->qpc_frequency.QuadPart;
       *remaining_frames=used<s->maximum?s->maximum-(uint32_t)used:0;
       uint64_t horizon=queued+rate/50u;
+      /* The decoder reserves the entire incoming real unit BEFORE allocating
+       * even one gap. A fixed 20 ms horizon can starve a 21+ ms unit forever
+       * once the queue shrinks. Allow at most one extra regular interval at
+       * a plausible two-unit receipt, never for a late worker or a burst.
+       * Free space and age remain independent hard limits. A missing sequence
+       * or damaged unit must still be confirmed by the codec. */
+      if (s->cadence.stable && arrival > s->arrival.arrival) {
+        double units = (double)(arrival-s->arrival.arrival)*BHT_RATE /
+                       ((double)m->qpc_frequency.QuadPart*s->cadence.unit);
+        uint64_t unit = ((uint64_t)(s->cadence.unit+1)*rate+BHT_RATE-1)/BHT_RATE;
+        if (units >= 1.25 && units <= 2.75 && used < unit && horizon < 2*unit)
+          horizon = 2*unit;
+      }
       if (*remaining_frames>horizon) *remaining_frames=(uint32_t)horizon;
     }
   }
@@ -894,6 +972,16 @@ static double clock_update(Input *s, double duration, double target, double peri
   s->drift = ratio - 1;
   return ratio;
 }
+/* If input resumed in a burst, trim only excess placeholders that were
+ * explicitly written as zeros. Never discard a single fresh capture frame. */
+static void retire_capture_padding(Input *s, uint32_t target) {
+  uint64_t end = atomic_load_explicit(&s->capture_zero_end, memory_order_acquire);
+  if (end <= s->cursor || s->available <= target) return;
+  uint64_t extra = s->available - target;
+  if (extra > end - s->cursor) extra = end - s->cursor;
+  s->cursor += extra;
+  s->available -= extra;
+}
 static int render_legacy(Mixer *m, float *output, uint32_t count, float master) {
   if (!m || !output || count > CAPACITY || !isfinite(master))
     return -1;
@@ -937,6 +1025,7 @@ static int render_legacy(Mixer *m, float *output, uint32_t count, float master) 
       uint64_t centred = (uint64_t)s->target + count / 2;
       clock_target = (uint32_t)(centred > s->maximum ? s->maximum : centred);
     }
+    retire_capture_padding(s, clock_target);
     if (s->buffering && s->available < clock_target) {
       atomic_fetch_add(&s->prefill, count);
       consumer_publish(s, epoch, control_generation, 0, 0);
@@ -1073,6 +1162,9 @@ API uint64_t bh_mix_value(Mixer *m, int index, int field) {
   if (field == 27) return atomic_load(&s->repair_boundaries);
   if (field == 28) return atomic_load(&s->repair_windows);
   if (field == 29) return atomic_load(&s->repair_frames);
+  if (field == 30) return bht_scale(atomic_load(&s->deadline_due), rate, BHT_RATE);
+  if (field == 31) return bht_scale(atomic_load(&s->deadline_fenced), rate, BHT_RATE);
+  if (field == 32) return bht_scale(atomic_load(&s->deadline_reserved), rate, BHT_RATE);
   if (field == 26) {
     unsigned generation = atomic_load(&s->control_generation);
     return atomic_load_explicit(&s->consumer_ready, memory_order_acquire) &&

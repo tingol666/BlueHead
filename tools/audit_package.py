@@ -33,6 +33,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def build_path_markers():
+    """Check native file macros and Windows resources without logging private paths."""
+    directories = {ROOT, Path.home()}
+    return {text.encode(encoding).lower()
+            for directory in directories if directory.parent != directory
+            for text in (str(directory) + os.sep, directory.as_posix() + "/")
+            for encoding in ("utf-8", "utf-16-le")}
+
+
 def forbidden(name):
     name = name.casefold()
     return (name in {"av", "av.libs", "numpy", "numpy.libs", "sounddevice", "sounddevice_data", "_sounddevice",
@@ -101,11 +110,16 @@ def audit(package):
     windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     system = (windows / "System32", windows)
     pe_count = 0
+    private_paths = build_path_markers()
     import_count = {"package": 0, "windows_system": 0, "windows_api_set": 0}
     for path in files:
         with path.open("rb") as stream:
             if stream.read(2) != b"MZ":
                 continue
+            image_bytes = stream.read().lower()
+            if any(prefix in image_bytes for prefix in private_paths):
+                fail("safe_material", path.relative_to(package).as_posix(), "Embedded build or user directory")
+            del image_bytes
         relative = path.relative_to(package).as_posix()
         try:
             with pefile.PE(str(path), fast_load=False) as image:

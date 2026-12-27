@@ -82,7 +82,8 @@ class RemoteMixer:
         snapshot = self.client.request("snapshot")
         return {"native_mixer": True, "native_runtime": True, "media_buffer_ms": self.target // 48,
                 "call_buffer_ms": self.call_target // 48, "underruns": sum(s["underruns"] for s in snapshot["sources"].values()),
-                "callback_contentions": 0, "continuity": {**snapshot, "sources": list(snapshot["sources"].values())},
+                "rebuffer_events": sum(s["rebuffer_events"] for s in snapshot["sources"].values()),
+                "continuity": {**snapshot, "sources": list(snapshot["sources"].values())},
                 "streams": [{"queued_ms": s["queued_frames"] / 48, "dropped_frames": s["dropped_frames"]}
                             for s in snapshot["sources"].values()]}
 

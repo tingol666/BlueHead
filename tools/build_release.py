@@ -93,6 +93,10 @@ def main():
     manifest = "\n".join(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.relative_to(portable).as_posix()
                          for p in sorted(portable.rglob("*")) if p.is_file())
     (portable / "manifest.sha256").write_text(manifest + "\n", "utf-8")
+    # A fresh build has the matching native inputs for a full PE/PYZ audit.
+    if not args.assemble_only:
+        run(sys.executable, ROOT / "tools/audit_package.py", portable,
+            "--report", ROOT / "work/package-audit.json")
     print(portable)
 
 

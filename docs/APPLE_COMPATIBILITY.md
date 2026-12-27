@@ -46,12 +46,12 @@ LC3-SWB-compatible without a successful observed negotiation and audio test.
 
 ## Offline evidence
 
-`tests/test_avrcp.py` exchanges real SDP/L2CAP/AVCTP/AV/C frames through Bumble
+The AVRCP regression suite exchanges real SDP/L2CAP/AVCTP/AV/C frames through Bumble
 virtual controllers. It covers two peers, Unicode metadata continuation,
 notifications, volume feedback rules, bounds, timeout/cancellation, collision
 recovery, late replies and ACL reconnects.
 
-`tests/test_avrcp_integration.py` exercises the Receiver and Engine together. It
+The integration suite exercises the Receiver and Engine together. It
 checks Apple-style 44.1 kHz SBC and MPEG-2 AAC-LC capability negotiation, native
 decoded PCM, AVDTP suspend/resume with AVRCP still connected, volume/gain
 separation, action validation, metadata log exclusion and repeated peer

@@ -53,6 +53,7 @@ private:
   struct Wire {
     uint32_t size = 0, epoch = 0;
     uint64_t encoded_at = 0;
+    uint64_t input_policy = 0;
     std::array<uint8_t, 120> bytes{};
   };
   std::unique_ptr<MediaServices> media_services;
@@ -72,6 +73,7 @@ private:
   Spsc<SmallPacket, 128> voice_rx;
   Spsc<Wire, 16> voice_tx;
   Wire tx_partial;
+  std::array<uint8_t, 120> quiet_voice{};
   uint32_t tx_offset = 0, tx_seen_epoch = 0;
   std::thread voice_worker;
   Handle voice_wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
@@ -88,6 +90,9 @@ private:
   std::array<uint64_t, 3> master_revisions{};
   uint64_t mute_revision = 0;
   std::atomic<bool> microphone_muted{false}, mix_enabled{false}, single{false};
+  // Low two bits block microphone and PC audio. Generation changes only
+  // across zero/mute boundaries, never during ordinary volume changes.
+  std::atomic<uint64_t> input_policy{0};
   std::atomic<int> media_owner{-1};
   std::string voice_key;
   std::unique_ptr<EndpointActor> endpoints;
@@ -99,10 +104,28 @@ private:
       throw SourceExpired();
     return found->second;
   }
+  // Serialized by parameter_mutex. The USB owner never waits for an input
+  // switch. A transition and every queue entry from the old policy are silent.
+  void publish_input_gains() {
+    const float mic = microphone_gain.load(), pc = mix_enabled ? system_gain.load() : 0.0f;
+    const float peer = device_gain.load();
+    const bool mute = microphone_muted.load();
+    const unsigned mask = mute || !peer ? 3u : (!mic ? 1u : 0u) | (!pc ? 2u : 0u);
+    const uint64_t old = input_policy.load();
+    if ((old & 3) == mask) {
+      api.bh_up_gain(uplink, mic, pc, peer, mute);
+      return;
+    }
+    input_policy = (old & ~uint64_t(7)) + 7;
+    endpoints->input_boundary(mask, mic, pc, peer, mute);
+    input_policy = (old & ~uint64_t(7)) + 8 + mask;
+    SetEvent(voice_wake);
+  }
   void voice_loop() {
     Priority priority;
     SmallPacket p;
     Wire wire;
+    uint64_t encoder_policy = input_policy.load();
     std::array<float, 11520> pcm{};
     std::array<uint8_t, 11520> pcm_fence{};
     Timer timer;
@@ -256,8 +279,11 @@ private:
         wire.encoded_at = ticks();
         test_pause(voice_tx_encode_stall);
         if (voice_stop || voice_handle == 0xffff) break;
-        api.bh_up_gain(uplink, microphone_gain.load(), system_gain.load(),
-                       microphone_muted ? 0.0f : device_gain.load(), microphone_muted.load());
+        wire.input_policy = input_policy.load();
+        if (wire.input_policy != encoder_policy) {
+          if (api.bh_voice_clear_tx_history(voice) < 0) { voice_decode_errors++; break; }
+          encoder_policy = wire.input_policy;
+        }
         if (api.bh_up_read_f32(uplink, pcm.data(), frame_samples) >= 0) {
           wire.epoch = voice_epoch;
           int n = api.bh_voice_encode_f32(voice, pcm.data(), frame_samples, wire.bytes.data(),
@@ -336,10 +362,11 @@ public:
       media[i] = std::make_unique<MediaStream>(*media_services, i);
       iso_receivers[i] = std::make_unique<IsoReceiver>(*media_services, i);
     }
-    iso_transmitter=std::make_unique<IsoTransmitter>(api,uplink,microphone_gain,system_gain,device_gain,microphone_muted);
+    iso_transmitter=std::make_unique<IsoTransmitter>(api,uplink,device_gain,input_policy);
     endpoints =
         std::make_unique<EndpointActor>(api, assets, mixer, uplink, offline, quiesced, voice_epoch,
                                         capture_owner, mix_enabled, voice_wake, injected_stalls);
+    publish_input_gains();
   }
   ~AudioGraph() {
     replay_stop = true;
@@ -375,9 +402,11 @@ public:
     iso_transmitter->controller_clock(handle,epoch,sequence,stamp,offset,host);
   }
   uint32_t media_route(uint16_t handle, uint16_t cid) override {
-    for (const auto &m : media)
-      if (m->handle == handle && m->cid == cid)
-        return m->epoch.load();
+    for (const auto &m : media) {
+      auto generation = m->epoch.load();
+      if (m->handle == handle && m->cid == cid && generation == m->epoch)
+        return generation;
+    }
     return false;
   }
   void media_packet(uint16_t handle, uint16_t cid, uint32_t generation, const uint8_t *p,
@@ -480,6 +509,13 @@ public:
         // is deliberately no failure/expiry branch after copying any bytes.
         (void)voice_tx.pop(tx_partial);
         tx_offset = 0;
+        const uint64_t policy = input_policy.load();
+        if (tx_partial.input_policy != policy || (policy & 3) == 3) {
+          // Finish any already submitted prefix as one indivisible codec
+          // frame. Replace only wholly unsent frames and preserve H2 sequence.
+          const unsigned prefix = frame == 60 ? 2 : 0;
+          std::memcpy(tx_partial.bytes.data() + prefix, quiet_voice.data() + prefix, frame - prefix);
+        }
       }
       uint32_t take = std::min(capacity - written, tx_partial.size - tx_offset);
       std::memcpy(out + written, tx_partial.bytes.data() + tx_offset, take);
@@ -504,7 +540,7 @@ public:
     for (auto &m : media)
       if (m->handle == handle) {
         m->paused = true;
-        m->epoch++;
+        m->renew_route();
         m->handle = 0xffff;
         api.bh_mix_connected(mixer,m->input,false);
       }
@@ -525,7 +561,7 @@ public:
     for (auto &iso : iso_receivers) iso->transport_lost();
     for (auto &m : media) {
       m->paused = true;
-      m->epoch++;
+      m->renew_route();
       m->handle = 0xffff;
       api.bh_mix_connected(mixer, m->input, false);
     }
@@ -549,8 +585,13 @@ public:
   }
   json command(const json &request) {
     std::string op = request.at("op").get<std::string>();
-    if (auto result = endpoints->command(request))
+    if (auto result = endpoints->command(request)) {
+      if (op == "system_audio") {
+        std::lock_guard<std::mutex> lock(parameter_mutex);
+        publish_input_gains();
+      }
       return *result;
+    }
     if (offline && (op == "audio_switch" || op == "system_audio"))
       throw std::runtime_error("Hardware opening is disabled in offline-test mode");
     if (request.contains("lease")) {
@@ -774,7 +815,7 @@ public:
       for (auto &iso : iso_receivers) iso->retire();
       for (auto &m : media) {
         m->paused = true;
-        m->epoch++;
+        m->renew_route();
       }
       endpoints->schedule("input", "", false);
       endpoints->schedule("system", "", false);
@@ -873,6 +914,7 @@ public:
         system_gain = gain;
       else
         throw std::runtime_error("Invalid gain bus");
+      if (index) publish_input_gains();
       return true;
     }
     if (op == "mute") {
@@ -881,6 +923,7 @@ public:
       if (revision >= mute_revision) {
         microphone_muted = request.at("muted").get<bool>();
         mute_revision = revision;
+        publish_input_gains();
       }
       return true;
     }
@@ -901,6 +944,7 @@ public:
         system_gain = request.value("system", 1.0f);
       if (!mute_revision)
         microphone_muted = request.value("muted", false);
+      publish_input_gains();
       return true;
     }
     if (op == "le_tx_prepare" || op == "le_tx_bind" || op == "le_tx_stop" || op == "le_tx_snapshot" || op=="le_tx_gain") {
@@ -927,7 +971,9 @@ public:
       if(op=="le_tx_gain") {
         auto gain=request.at("gain").get<float>();
         require(std::isfinite(gain) && gain>=0 && gain<=2,"Invalid LE source gain");
+        std::lock_guard<std::mutex> lock(parameter_mutex);
         device_gain=gain;
+        publish_input_gains();
       } else if (op == "le_tx_bind") {
         auto handle=request.at("handle").get<uint32_t>(), parent=request.at("parent").get<uint32_t>();
         require(handle<=0xeff && parent<=0xeff,"Invalid LC3 microphone handle");
@@ -1002,7 +1048,7 @@ public:
       auto handle = request.at("handle").get<uint32_t>(), cid = request.at("cid").get<uint32_t>();
       require(handle <= 0xfff && cid >= 0x40 && cid <= 0xffff, "Invalid media route");
       m.handle = 0xffff;
-      m.epoch++;
+      m.renew_route();
       m.cid = cid;
       m.handle = handle;
       api.bh_mix_connected(mixer,id,true);
@@ -1012,7 +1058,7 @@ public:
       auto &m = *media[key_input(request.at("key"))];
       std::lock_guard<std::mutex> commit(m.commit_mutex);
       m.handle = m.cid = 0xffff;
-      m.epoch++;
+      m.renew_route();
       m.paused = true;
       api.bh_mix_connected(mixer,m.input,false);
       api.bh_mix_clear(mixer, m.input);
@@ -1021,10 +1067,10 @@ public:
     if (op == "media_pause") {
       auto &m = *media[key_input(request.at("key"))];
       std::lock_guard<std::mutex> commit(m.commit_mutex);
-      m.paused = request.at("paused").get<bool>();
-      m.epoch++;
-      if (!m.paused)
-        m.restart = true;
+      const bool pause = request.at("paused").get<bool>();
+      m.paused = true;
+      m.renew_route();
+      m.paused = pause;
       if (m.paused)
         api.bh_mix_clear(mixer, m.input);
       m.guard_reset = true;
@@ -1047,7 +1093,19 @@ public:
       std::unique_ptr<bh_voice, decltype(api.bh_voice_destroy)> prepared(
           api.bh_voice_create_at(codec, native_rate), api.bh_voice_destroy);
       require(prepared != nullptr, "Native voice codec unavailable");
+      std::array<uint8_t, 120> quiet{};
+      if (codec != BH_VOICE_CVSD) {
+        // Prepare one legal silence frame on the control path, leaving the
+        // real encoder's history and initial H2 sequence untouched.
+        std::unique_ptr<bh_voice, decltype(api.bh_voice_destroy)> blank(
+            api.bh_voice_create_at(codec, native_rate), api.bh_voice_destroy);
+        std::array<float, 240> zeros{};
+        require(blank && api.bh_voice_encode_f32(blank.get(), zeros.data(), native_rate * 75 / 10000,
+                                               quiet.data(), quiet.size()) == 60,
+                "Cannot prepare silent voice frame");
+      }
       stop_voice();
+      quiet_voice = quiet;
       require(api.bh_mix_format(mixer, id, native_rate) == 0,
               "Cannot prepare native voice output format");
       require(api.bh_up_budget(uplink,1440,0)==0,"Cannot restore classic voice capture budget");
@@ -1092,12 +1150,16 @@ public:
 #include "../testing/runtime_replay.hpp"
 #include "../testing/runtime_iso_replay.hpp"
   json snapshot() {
+    // The decoder publishes these counters after it commits PCM. Sample
+    // them before the corresponding queue so a new count is never paired
+    // with a queue observation from before its write. No callback lock.
+    const auto committed_plc = voice_plc.load();
+    const auto committed_voice = voice_frames.load();
     json sources = json::object();
-    for (const auto &pair : keys) {
-      int id = pair.second;
+    auto source_counters = [&](int id) -> json {
       uint64_t playable = 0;
       bool playout_ready = api.bh_mix_playout_frames(mixer, id, &playable) != 0;
-      sources[pair.first] = {
+      return {
           {"pcm_rate", api.bh_mix_value(mixer, id, 20)},
           {"queued_frames", api.bh_mix_value(mixer, id, 0)},
           {"dropped_frames", api.bh_mix_value(mixer, id, 1)},
@@ -1113,6 +1175,9 @@ public:
           {"accelerated_frames", api.bh_mix_value(mixer, id, 12)},
           {"expired_frames", api.bh_mix_value(mixer, id, 13)},
           {"fence_reanchors", api.bh_mix_value(mixer, id, 25)},
+          {"deadline_due_frames", api.bh_mix_value(mixer, id, 30)},
+          {"deadline_fenced_frames", api.bh_mix_value(mixer, id, 31)},
+          {"deadline_reserved_frames", api.bh_mix_value(mixer, id, 32)},
           {"playout_ready", playout_ready},
           {"playable_frames", playable},
           {"gap_owner", api.bh_mix_value(mixer, id, 14)},
@@ -1122,10 +1187,24 @@ public:
           {"recovery_discarded_frames", api.bh_mix_value(mixer, id, 18)},
           {"invalid_samples", api.bh_mix_value(mixer, id, 19)},
           {"drift_ppm", static_cast<int64_t>(api.bh_mix_value(mixer, id, 2)) - 1000}};
-      if (pair.first.rfind("call:", 0) != 0)
-        sources[pair.first]["media"] = media[id]->snapshot();
-      if (iso_receivers[id]->snapshot().value("epoch", 0u))
-        sources[pair.first]["le_audio"] = iso_receivers[id]->snapshot();
+    };
+    for (const auto &pair : keys) {
+      int id = pair.second;
+      auto &source = sources[pair.first];
+      if (pair.first.rfind("call:", 0) == 0) {
+        source = source_counters(id);
+      } else {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+          auto stamp = media[id]->publication.load();
+          source = source_counters(id);
+          source["media"] = media[id]->read_counters();
+          if (!(stamp & 1u) && stamp == media[id]->publication.load())
+            break;
+        }
+      }
+      auto iso_state = iso_receivers[id]->snapshot();
+      if (iso_state.value("epoch", 0u))
+        source["le_audio"] = std::move(iso_state);
     }
 
     json up = json::object();
@@ -1173,8 +1252,8 @@ public:
                      // This control snapshot is not the SPSC consumer. Clamp
                      // its separate cursor observations to the producer's bound.
                      {"tx_queued_frames", std::min<size_t>(2, voice_tx.size())},
-                     {"decoded_frames", voice_frames.load()},
-                     {"plc_frames", voice_plc.load()},
+                     {"decoded_frames", committed_voice},
+                     {"plc_frames", committed_plc},
                      {"decode_errors", voice_decode_errors.load()},
                      {"pcm_rate", voice ? api.bh_voice_pcm_rate(voice) : 0},
                      {"expired_packets", voice_expired_packets.load()},

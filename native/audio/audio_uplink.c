@@ -22,6 +22,7 @@ void bh_mix_free(Mixer *);
 int bh_mix_add(Mixer *, uint32_t, uint32_t);
 void bh_mix_remove(Mixer *, int);
 void bh_mix_clear(Mixer *, int);
+void bh_mix_capture_block(Mixer *, int, int);
 void bh_mix_gain(Mixer *, int, float);
 void bh_mix_write_s16_mono(Mixer *, int, const int16_t *, uint32_t);
 void bh_mix_write_f32_mono(Mixer *, int, const float *, uint32_t);
@@ -52,6 +53,7 @@ typedef struct {
   Ring mic, system;
   uint32_t maximum, trim, rate;
   atomic_uint mic_gain, system_gain, device_gain;
+  atomic_uint blocked;
   atomic_int muted, adaptive;
   atomic_ullong excess[2];
   Mixer *clock;
@@ -73,6 +75,7 @@ API Uplink *bh_up_create(void) {
   atomic_init(&u->mic_gain, bits(1));
   atomic_init(&u->system_gain, bits(1));
   atomic_init(&u->device_gain, bits(1));
+  atomic_init(&u->blocked, 0);
   atomic_init(&u->muted, 0);
   atomic_init(&u->adaptive, 0);
   atomic_init(&u->excess[0], 0);
@@ -257,6 +260,18 @@ API int bh_up_adaptive(Uplink *u, int enabled) {
 API void bh_up_gain(Uplink *u, float mic, float system, float device, int muted) {
   if (!u || !isfinite(mic) || !isfinite(system) || !isfinite(device))
     return;
+  unsigned mask = muted || device == 0 ? 3u : (mic == 0 ? 1u : 0u) | (system == 0 ? 2u : 0u);
+  if (mask != atomic_load(&u->blocked)) {
+    EnterCriticalSection(&u->lock);
+    unsigned changed = atomic_exchange(&u->blocked, mask) ^ mask;
+    for (int bus = 0; bus < 2; ++bus) {
+      if (!(changed & (1u << bus))) continue;
+      Ring *r = bus ? &u->system : &u->mic;
+      r->read = r->size = 0;
+      bh_mix_capture_block(u->clock, u->input[bus], mask & (1u << bus));
+    }
+    LeaveCriticalSection(&u->lock);
+  }
   atomic_store(&u->mic_gain, bits(mic));
   atomic_store(&u->system_gain, bits(system));
   atomic_store(&u->device_gain, bits(device));
@@ -289,6 +304,10 @@ API void bh_up_write(Uplink *u, int bus, const uint8_t *data, uint32_t size) {
   }
   EnterCriticalSection(&u->lock);
   Ring *r = bus ? &u->system : &u->mic;
+  if (atomic_load(&u->blocked) & (1u << !!bus)) {
+    LeaveCriticalSection(&u->lock);
+    return;
+  }
   if (size > u->maximum) {
     data += size - u->trim;
     size = u->trim;

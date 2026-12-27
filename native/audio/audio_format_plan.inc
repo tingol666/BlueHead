@@ -136,6 +136,7 @@ API int bh_mix_format_try_commit(BhMixFormatPlan *p) {
     s->repair_checked=w;s->repair_remaining=s->repair_total=s->repair_waiting=0;
     s->last_arrival=s->previous_frames=0;s->jitter_peak=0;
     memset(&s->arrival,0,sizeof(s->arrival));atomic_store(&s->jitter_view,0);
+    reset_cadence(s);
   } else {
     for(size_t i=0;i<p->route_count;++i) {
       MixRoute *route=p->routes[i].identity;
@@ -163,12 +164,14 @@ API int bh_mix_format_try_commit(BhMixFormatPlan *p) {
     atomic_store(&s->recovery_discarded,bht_scale(atomic_load(&s->recovery_discarded),old,rate));
     atomic_store(&s->target_view,s->target);
     atomic_store(&s->read,0);atomic_store(&s->write,0);atomic_store(&s->trim,0);
+    atomic_store(&s->capture_zero_end,0);
     s->cursor=s->available=s->history_count=0;s->last_fence=UINT64_MAX;
     s->repair_checked=0;s->repair_remaining=s->repair_total=s->repair_waiting=0;
     atomic_store(&s->repair_highwater,0);
     s->render_rate=0;s->adaptive_target=s->target;
     s->last_arrival=s->previous_frames=0;
     memset(&s->arrival,0,sizeof(s->arrival));atomic_store(&s->jitter_view,0);
+    reset_cadence(s);
     if(old==BHT_RATE && rate!=BHT_RATE) atomic_fetch_add(&m->native_formats,1);
     else if(old!=BHT_RATE && rate==BHT_RATE) atomic_fetch_sub(&m->native_formats,1);
     atomic_store(&s->source_rate,rate);

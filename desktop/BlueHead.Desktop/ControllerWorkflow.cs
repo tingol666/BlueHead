@@ -20,11 +20,11 @@ public partial class MainWindow
         return matches.Count == 1 ? choice with { Name = matches[0].DeviceLabel } : choice;
     }
     internal ControllerGuide? CurrentControllerGuide => settings.mode == "advanced" && ReceptionAdapter is { } adapter &&
-        adapter.AdapterId == controllerFailureId && controllerCode != null ? BluetoothSetup.Controller(controllerCode, controllerProfile ?? "") : null;
+        adapter.AdapterId == controllerFailureId && controllerCode != null ? BluetoothSetup.Controller(controllerCode, controllerProfile ?? "", adapter.HasBackup) : null;
     internal bool ControllerNeedsInitialization => CurrentControllerGuide != null && ReceptionAdapter?.HasBackup == true &&
         controllerCode is "controller_unresponsive" or "controller_hardware_error" or "controller_restarted" or "controller_connection_lost";
     private ControllerGuide? SelectedControllerGuide => DriverPicker.SelectedItem is DriverDevice adapter &&
-        adapter.AdapterId == controllerFailureId && controllerCode != null ? BluetoothSetup.Controller(controllerCode, controllerProfile ?? "") : null;
+        adapter.AdapterId == controllerFailureId && controllerCode != null ? BluetoothSetup.Controller(controllerCode, controllerProfile ?? "", adapter.HasBackup) : null;
     private bool ApplyControllerFailure(JsonElement message)
     {
         string code = message.Text("category");
@@ -32,7 +32,10 @@ public partial class MainWindow
             code is "source_expired" or "native_channel" or "session_cleanup" or "usb_callback_failed" or "device_removed" || ReceptionAdapter == null) return false;
         controllerFailureId = ReceptionAdapter.AdapterId;
         controllerCode = code; controllerProfile = message.Text("firmware_profile"); controllerDiagnostic = message.Text("message");
-        var guide = BluetoothSetup.Controller(code, controllerProfile);
+        var guide = BluetoothSetup.Controller(code, controllerProfile, ReceptionAdapter.HasBackup);
+        DriverResult.Text = "";
+        usageOutcomeTitle = usageOutcomeDetail = null;
+        usageOutcomeFailed = false;
         ControllerPreparation.IsExpanded = guide.CanAcquire;
         ShowNotice(guide.Title + "。" + guide.Detail); controllerNotice = true;
         ScheduleDriverRecheck();
@@ -66,7 +69,17 @@ public partial class MainWindow
             DriverNativeDetails.Text += "\n启动详情：" + controllerDiagnostic;
         if (device != null && device.InstanceId == driverResultInstance && driverDiagnostic != null)
             DriverNativeDetails.Text += "\n恢复详情：" + driverDiagnostic;
-        if (guide != null && dedicated) { DriverStateTitle.Text = "3  " + guide.Title; DriverStatus.Text = guide.CanAcquire ? "在“需要准备蓝牙启动文件”区域点击“自动获取启动文件”，或“从原厂驱动包提取”。完成后回音频中心点击“开始接收”。" : "此设备仍是专用驱动，但蓝牙没有正常响应。在本页底部右侧点击“修复专用蓝牙”，并允许管理员授权；完成后回音频中心点击“开始接收”。"; }
+        bool warning = guide != null || driverInventoryError != null || device is { Healthy: false } or { RebootRequired: true } ||
+            (!dedicated && device?.SystemRadioReady == false);
+        DriverStateTitle.Foreground = warning ? UsageBrush("#A73545") : (System.Windows.Media.Brush)FindResource("Accent");
+        if (guide != null && dedicated)
+        {
+            DriverStateTitle.Text = "3  " + guide.Title;
+            DriverStatus.Text = guide.CanAcquire ? "展开“需要准备蓝牙启动文件”，点击“自动获取启动文件”或“从原厂驱动包提取”。"
+                : !guide.CanOriginal || device?.HasBackup != true ? guide.Detail
+                : HasPendingMode ? "如需修复专用蓝牙，先取消上方的使用方式更改。"
+                : "此设备没有正常响应。先点右上角“重新检测”，仍有问题时点击下方“修复专用蓝牙”，按提示允许管理员授权。";
+        }
     }
     private static string RuntimeTool()
     {
@@ -154,7 +167,10 @@ public partial class MainWindow
         await DriverOperation(DriverPicker.SelectedItem is DriverDevice device && BluetoothSetup.Dedicated(device) ? "initialize-original" : "repair-system");
     private void RetryControllerClick(object sender, RoutedEventArgs e)
     {
-        if (!RetryControllerButton.IsEnabled) return;
-        ClearControllerFailure(); DriverResult.Text = "回到“音频中心”，点击右上角“开始接收”重试。";
+        if (!RetryControllerButton.IsEnabled || SelectedControllerGuide?.CanAcquire != true) return;
+        ClearControllerFailure();
+        DriverResult.Text = "点击音频中心右上角的“开始接收”时会重新检查启动文件。";
+        ShowPage("home");
+        StartButton.Focus();
     }
 }

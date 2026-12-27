@@ -25,9 +25,9 @@ setuptools==84.2.1
 typing_extensions==4.16.0
 wcwidth==0.9.3
 websockets==17.3
-winrt-runtime==4.0.0
-winrt-Windows.Devices.Enumeration==4!10.0.28000.2705
-winrt-Windows.Foundation==4!10.0.28000.2705
-winrt-Windows.Foundation.Collections==4!10.0.28000.2705
-winrt-Windows.Media.Audio==4!10.0.28000.2705
-winrt-Windows.Storage.Streams==4!10.0.28000.2705
+winrt-runtime==4.2.1
+winrt-Windows.Devices.Enumeration==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Media.Audio==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231

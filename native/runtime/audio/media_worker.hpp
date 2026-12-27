@@ -39,7 +39,8 @@ public:
   Spsc<Packet, 16> queue;
   Handle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   std::thread worker;
-  std::atomic<bool> stop{false}, paused{true}, restart{false};
+  std::atomic<bool> stop{false}, paused{true};
+  bool restart = false; // Owned by the decoder thread.
   std::atomic<uint32_t> stall{0}, commit_stall{0}, isolated_fault{0};
   std::atomic<uint32_t> handle{0xffff}, cid{0xffff}, epoch{1}, producers{0};
   uint32_t lease = 0;
@@ -57,12 +58,29 @@ public:
   uint32_t codec = 0, rate = 0, channels = 0, depth = 16;
   std::string key;
   std::mutex commit_mutex;
+  // One decoder writer per stream. Diagnostics can retry a torn group of
+  // atomic counter reads without ever taking the worker's commit lock.
+  std::atomic<uint32_t> publication{0};
+  struct Publishing {
+    std::atomic<uint32_t> &counter;
+    explicit Publishing(std::atomic<uint32_t> &value) : counter(value) { ++counter; }
+    ~Publishing() { ++counter; }
+  };
   StreamGuard guard;
   std::atomic<bool> allowed{true}, protected_audio{false}, guard_reset{true};
   uint64_t meter_start = 0, meter_bytes = 0, meter_packets = 0;
   std::atomic<uint64_t> bitrate{0};
   std::atomic<double> packets_per_second{0};
   explicit MediaStream(MediaServices &c, int id) : core(c), input(id) {}
+  void renew_route() {
+    // A fragmented SDU may span a pause or an input-slot reassignment.
+    // Per-slot counters can collide when a handle/CID moves to another slot.
+    static std::atomic<uint32_t> serial{1};
+    auto next = serial.fetch_add(1);
+    if (!next)
+      next = serial.fetch_add(1);
+    epoch = next;
+  }
   void reset_observations() {
     packets = drops = decoded = errors = coded = lost = recoveries = last_packet = last_decoded =
         concealed = timeline_resets = expired_packets = decoder_restarts = malformed_packets = 0;
@@ -121,6 +139,7 @@ public:
     retire();
     codec = code;
     failure = {};
+    restart = false;
     recovery_restart = false;
     decoder_repair = false;
     decoder_repair_after = 0;
@@ -132,6 +151,7 @@ public:
     reset_observations();
     decoder = prepared.release();
     isolated = std::move(prepared_isolated);
+    isolated_retry = 0;
     isolated_seen.fill(0);
     isolated_pending_reset = false;
     isolated_pcm = std::move(prepared_pcm);
@@ -141,7 +161,7 @@ public:
     core.api.bh_mix_clear(core.mixer, input);
     stop = false;
     paused = true;
-    epoch++;
+    renew_route();
     worker = std::thread([this] { run(); });
   }
   void enqueue(uint32_t generation, const uint8_t *data, uint32_t n) {
@@ -149,7 +169,7 @@ public:
     if (handle != 0xffff && !paused && generation == epoch && n && n <= 65535) {
       Packet p;
       p.size = n;
-      p.epoch = epoch;
+      p.epoch = generation;
       p.arrival = ticks();
       std::memcpy(p.data.data(), data, n);
       last_packet = p.arrival;
@@ -180,12 +200,22 @@ public:
   void run() {
     Priority priority;
     Packet p;
+    uint32_t decoder_epoch = 0;
     while (!stop) {
       WaitForSingleObject(wake, INFINITE);
       while (!stop && queue.pop(p)) {
         core.pause(stall);
         if (paused || p.epoch != epoch)
           continue;
+        // Compare the packet's original route on the consumer thread.
+        // An old packet cannot consume a new route's restart notification.
+        if (p.epoch != decoder_epoch) {
+          restart = decoder_epoch != 0;
+          decoder_epoch = p.epoch;
+          recovery_restart = false;
+          restart_after = 0;
+          failure = {};
+        }
         // A worker wake is not permission to play arbitrarily old sound.
         // Only this consumer retires compressed entries; the HCI producer
         // never mutates an SPSC read pointer or a decoder instance.
@@ -193,7 +223,9 @@ public:
           continue;
         if (restart && seconds() < restart_after)
           continue;
-        if (restart.exchange(false)) {
+        bool reset_isolated = false;
+        if (restart) {
+          restart = false;
           decoder_repair = false; // Explicit/expired source retirement wins.
           decoder_repair_after = 0;
           producer_position_frames = 0;
@@ -207,8 +239,11 @@ public:
               restart_after = seconds() + 1;
               continue;
             }
-          } else
-            isolated.reset();
+          } else {
+            reset_isolated = isolated != nullptr;
+            isolated_seen.fill(0);
+            isolated_pending_reset = false;
+          }
           if (recovery_restart) {
             decoder_restarts++;
             recovery_restart = false;
@@ -231,18 +266,22 @@ public:
                 continue;
               isolated = std::make_unique<IsolatedMediaWorker>(core.assets, rate, channels, codec, depth);
               isolated_seen.fill(0);
+              isolated_pending_reset = false;
             }
             if(auto fault=isolated_fault.exchange(0)) isolated->inject_fault(fault);
             uint32_t free_frames=0, remaining_frames=0, uncertain=0;
             core.api.bh_mix_gap_budget(core.mixer,input,rate,p.arrival,&free_frames,&remaining_frames);
             uint64_t stats[24]{};
             uint32_t frames = isolated->feed(p.data.data(), p.size, isolated_pcm.get(),
-                                             isolated_fence.get(),stats,free_frames,remaining_frames,uncertain);
+                                             isolated_fence.get(),stats,free_frames,remaining_frames,uncertain,
+                                             reset_isolated);
             auto delta = [&](size_t field) {
               return stats[field] >= isolated_seen[field] ? stats[field] - isolated_seen[field]
                                                       : stats[field];
             };
             uint64_t genuine = delta(0), newly_lost = delta(5), failed = delta(3);
+            core.pause(commit_stall);
+            Publishing update(publication);
             coded += delta(2);
             lost += newly_lost;
             recoveries += delta(4);
@@ -254,7 +293,6 @@ public:
             gap_omitted_unknown+=delta(22); gap_omitted_exact_source+=delta(23);
             isolated_pending_reset = isolated_pending_reset || delta(11) != 0;
             std::copy(std::begin(stats), std::end(stats), isolated_seen.begin());
-            core.pause(commit_stall);
             std::lock_guard<std::mutex> commit(commit_mutex);
             if (!paused && p.epoch == epoch && !past_deadline(p)) {
               update_guard(p.arrival, genuine, newly_lost, failed);
@@ -293,6 +331,7 @@ public:
         core.api.bh_media_gap_context(decoder,free_frames,remaining_frames);
         int result = core.api.bh_media_feed(decoder, p.data.data(), p.size);
         core.pause(commit_stall);
+        Publishing update(publication);
         auto real_frames = core.api.bh_media_value(decoder, 0) - before_frames;
         auto failed = core.api.bh_media_value(decoder, 3) - before_errors;
         if (result < 0 && !failed)
@@ -344,6 +383,14 @@ public:
     }
   }
   json snapshot() {
+    for (unsigned attempt = 0;; ++attempt) {
+      auto stamp = publication.load();
+      auto state = read_counters();
+      if (attempt == 2 || (!(stamp & 1u) && stamp == publication.load()))
+        return state;
+    }
+  }
+  json read_counters() {
     auto last = last_packet.load(), recent = last_decoded.load();
     auto packet_age = age_ticks(last), decoded_age = age_ticks(recent);
     return {{"codec", codec},
@@ -368,6 +415,9 @@ public:
             {"gap_omitted_unknown_units",gap_omitted_unknown.load()},
             {"gap_omitted_exact_source_frames",gap_omitted_exact_source.load()},
             {"recoveries", recoveries.load()},
+            {"underruns", core.api.bh_mix_value(core.mixer, input, 3)},
+            {"rebuffer_events", core.api.bh_mix_value(core.mixer, input, 10)},
+            {"expired_frames", core.api.bh_mix_value(core.mixer, input, 13)},
             {"protected", protected_audio.load()},
             {"playing", !paused && recent && decoded_age < frequency() * 3 / 2},
             {"buffer_ms", core.api.bh_mix_value(core.mixer, input, 0) / 48.0},

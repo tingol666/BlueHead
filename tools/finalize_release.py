@@ -159,7 +159,12 @@ def main():
     lines += ['RMDir "$INSTDIR\\' + nsis_literal(str(path.relative_to(portable))) + '"' for path in directories]
     remove.write_text("\n".join(lines) + "\n", "utf-8-sig")
     installer = release / f"BlueHead-{VERSION}-Setup-x64.exe"
+    updater = build / "updater"
+    subprocess.run(["dotnet", "build", str(ROOT / "installer/BlueHead.Upgrade/BlueHead.Upgrade.csproj"),
+                    "-o", str(updater), "-c", "Release", "-p:RestoreLockedMode=true", "-p:DebugType=None"],
+                   cwd=ROOT, check=True)
     subprocess.run([str(args.nsis.resolve()), "/V2", "/DAPP_VERSION=" + VERSION, "/DRELEASE_DIR=" + str(portable),
+                    "/DUPDATER=" + str(updater), "/DMANIFEST_HASH=" + digest(portable / "manifest.sha256"),
                     "/DOUTPUT_FILE=" + str(installer), "/DREMOVE_FILES=" + str(remove),
                     str(ROOT / "installer/BlueHead.nsi")], cwd=ROOT / "installer", check=True)
     portable_zip = release / f"BlueHead-{VERSION}-Portable-x64.zip"

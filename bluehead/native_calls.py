@@ -153,7 +153,7 @@ class NativeCallManager(CallManager):
         # Any pre-registration packet forwarded by HCI is never decoded here.
         link.sink = lambda _packet: None
         link.once("disconnection", lambda _reason: self.audio_closed(key, link))
-        self.emit("call", key=key, state=f"语音通道已连接 · {CODEC_NAMES[codec]}，正在打开麦克风", phase="active")
+        self.emit("call", key=key, state=f"语音通道已连接 · {CODEC_NAMES[codec]}，正在打开麦克风", phase="channel")
         self.capture_tasks[key] = self.spawn(self.open_microphone(key, link, 48000))
         if self.system_enabled:
             self.system_capture_tasks[key] = self.spawn(self.open_system_capture(key, link, 48000))

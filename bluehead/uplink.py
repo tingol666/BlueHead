@@ -76,7 +76,14 @@ class CallRouter:
             if key == self.owner:
                 if self.adaptive and len(data) % 2:
                     raise ValueError("Adaptive capture requires complete S16 samples")
+                self._publish_levels(key)
                 self.api.bh_up_write(self.handle, bus, data, len(data))
+
+    def _publish_levels(self, key):
+        # Capture must see mute changes before admitting the next block,
+        # including when a remote temporarily stops requesting frames.
+        gain = self.device_gains.get(key, 1.0) * self.device_standard_gains.get(key, 1.0)
+        self.api.bh_up_gain(self.handle, self.microphone_gain, self.system_gain, gain, self.muted)
 
     def write_microphone(self, key, data):
         self._write(key, data, 0)
@@ -92,8 +99,7 @@ class CallRouter:
                 return bytes(length)
             if self.adaptive and length % 2:
                 raise ValueError("Adaptive capture requires complete S16 samples")
-            self.api.bh_up_gain(self.handle, self.microphone_gain, self.system_gain,
-                                self.device_gains.get(key, 1.0) * self.device_standard_gains.get(key, 1.0), self.muted)
+            self._publish_levels(key)
             output = c.create_string_buffer(length)
             if self.api.bh_up_read(self.handle, output, length) < 0:
                 raise ValueError("Invalid microphone buffer")

@@ -1,7 +1,7 @@
 """Build pinned, WASAPI-only device I/O; no downloads or hardware operations."""
 
 from pathlib import Path
-from native_build import compiler as find_compiler, includes
+from native_build import compiler as find_compiler, includes, source_prefix_flags
 import hashlib
 import argparse
 import subprocess
@@ -32,6 +32,7 @@ subprocess.run(
         "-Wextra",
         "-Werror",
         *includes(),
+        *source_prefix_flags(),
         "-static-libgcc",
         "-Wl,--no-insert-timestamp",
         "-s",

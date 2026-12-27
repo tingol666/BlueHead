@@ -35,7 +35,9 @@ internal static class BluetoothSetup
             _ => new("正在修复 BlueHead 专用蓝牙", "正在使用原厂驱动初始化蓝牙，再返回专用方式。请等待完成；若仍需重启，会明确提示。")
         };
     }
-    public static ControllerGuide Controller(string code, string profile)
+    internal const string SharedSteps = "在 Windows 蓝牙设置中配对并连接手机或平板。回到音频中心选择设备，点击“接收此设备的音频”。";
+    internal const string NoDriverBackup = "此设备没有可用的原厂驱动备份。请先安装电脑或蓝牙设备厂商提供的蓝牙驱动，再点击“重新检测”。";
+    public static ControllerGuide Controller(string code, string profile, bool hasBackup = true)
     {
         bool known = profile.Length is > 0 and <= 80 && profile.All(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.');
         if (code == "unsupported_capability")
@@ -44,6 +46,7 @@ internal static class BluetoothSetup
             return new("需要准备蓝牙启动固件", "可在线获取匹配文件，或从原厂驱动包提取。校验后保存在本机，之后无需联网。", known, true, true);
         if (code is "catalog_untrusted" or "invalid_firmware")
             return new("固件校验未通过", "请重新安装完整的官方 BlueHead 包。不会加载未经验证的文件；也可恢复系统蓝牙。", false, false, false);
+        if (!hasBackup) return new("专用蓝牙暂时不可用", NoDriverBackup, false, false, true);
         if (code is "controller_unresponsive" or "controller_hardware_error" or "controller_restarted" or "controller_connection_lost")
             return new("蓝牙暂时不可用", "接收已停止。点击此提示右侧“处理蓝牙问题”，再在页面底部右侧点击“修复专用蓝牙”。由你确认后才会请求管理员授权；完成后回音频中心点击“开始接收”。", false, true, true);
         return new("蓝牙启动失败", "请先重试。仍然失败时，请打开左侧“蓝牙驱动设置”，在页面底部右侧点击“修复专用蓝牙”；需要重启电脑时会明确提示。", false, true, true);
@@ -64,7 +67,7 @@ internal static class BluetoothSetup
             return new(true, false, effective, effective == "restore" ? "驱动恢复完成，请重启电脑。" : "蓝牙已切换，请重启电脑后开始接收。");
         if (operation == "initialize-original" && !dedicated)
             return new(true, false, effective, "已恢复系统蓝牙，本次未恢复声音和麦克风。可先使用基础模式收听媒体，或稍后在本页底部右侧点击“备份并启用专用蓝牙”。");
-        return new(true, true, effective, operation == "initialize-original" ? "专用蓝牙已修复。回音频中心点击“开始接收”，再在手机／平板上重新连接。" : dedicated ? "进阶模式已准备好。回音频中心点击“开始接收”，再在手机／平板的蓝牙列表中连接电脑。" : "Windows 蓝牙已恢复，基础模式已生效。请在电脑的 Windows 蓝牙设置中配对手机／平板，再回音频中心选择设备并点击“接收此设备的音频”。");
+        return new(true, true, effective, operation == "initialize-original" ? "专用蓝牙已修复。回音频中心点击“开始接收”，再在手机／平板上重新连接。" : dedicated ? "进阶模式已准备好。回音频中心点击“开始接收”，再在手机／平板的蓝牙列表中连接电脑。" : "Windows 蓝牙已恢复，基础模式已生效。现在可以在 Windows 中重新连接键盘、鼠标和耳机。");
     }
     public static bool ModeAvailable(string mode, DriverDevice? device, bool systemReady)
     {
@@ -93,11 +96,14 @@ internal static class BluetoothSetup
         if (shared)
         {
             if (target is { RebootRequired: true } && !Dedicated(target)) return Restart();
-            if (systemRadioReady) return new(BluetoothSetupStage.Ready, "系统蓝牙已就绪", "在电脑打开 Windows 蓝牙设置，添加并配对手机／平板；回音频中心选择已配对设备，点击“接收此设备的音频”，然后在手机／平板播放音乐或视频。", "开始接收");
+            if (systemRadioReady) return new(BluetoothSetupStage.Ready, "系统蓝牙已就绪", SharedSteps, "开始接收");
             if (restorableDedicated) return new(BluetoothSetupStage.SystemRestoreRequired, "需要切换蓝牙使用方式", "先打开左侧“蓝牙驱动设置”，在页面底部右侧点击“恢复 Windows 蓝牙”。恢复后，在电脑的 Windows 蓝牙设置中配对手机／平板，再回音频中心选择设备并点击“接收此设备的音频”。", "设置基础模式");
             return new(BluetoothSetupStage.SystemBluetoothRequired, "打开 Windows 蓝牙", "请点击“打开 Windows 蓝牙”，在电脑的 Windows 设置中打开蓝牙，点击“添加设备”→“蓝牙”配对手机／平板。完成后回 BlueHead 点击“重新检测”。", "打开 Windows 蓝牙");
         }
-        if (target?.RebootRequired == true) return Restart(true);
+        if (target?.RebootRequired == true)
+            return Dedicated(target) && !target.HasBackup
+                ? new(BluetoothSetupStage.RestartRequired, "专用驱动尚未生效", NoDriverBackup, "打开蓝牙驱动设置")
+                : Restart(Dedicated(target));
         if (target != null && !Dedicated(target)) return new(BluetoothSetupStage.DedicatedRequired, "需要切换接收方式", "请打开左侧“蓝牙驱动设置”，阅读影响后，在页面底部右侧点击“备份并启用专用蓝牙”。该蓝牙设备连接的鼠标、键盘和耳机会断开；以后可恢复 Windows 蓝牙。", "设置进阶模式");
         if (target is { Healthy: false }) return new(BluetoothSetupStage.Unavailable, "接收适配器尚不可用", "请检查适配器连接或 Windows 设备状态，再刷新。原驱动备份会保留。", "检查蓝牙设置");
         if (!transportPresent) return new(BluetoothSetupStage.SelectAdapter, "选择接收适配器", "进阶模式需要一个电脑蓝牙设备使用专用驱动。请打开蓝牙驱动设置准备，或在上方改选基础模式，只接收音乐、视频声音。", "打开蓝牙驱动设置");
@@ -110,7 +116,7 @@ internal static class BluetoothSetup
         if (device == null) return new("未选择适配器", "请在上方选择电脑的蓝牙设备。没有列出时，插入 USB 蓝牙适配器后点击“重新检测”。", false, false, "启用专用接收", "设置基础模式");
         if (Dedicated(device))
             return new(device.RebootRequired ? "专用驱动尚未生效" : device.Healthy ? "此适配器由 BlueHead 专用" : "专用适配器尚不可用",
-                device.RebootRequired ? "Windows 尚未完成驱动切换。请在本页底部右侧点击“修复专用蓝牙”，先释放旧连接并重新启用设备；仍不能完成时再按最终提示重启电脑。" : device.Healthy ? "专用驱动已启用，可用于进阶模式。在本页底部右侧：需要连接 Windows 蓝牙键盘、鼠标／耳机时，点“恢复 Windows 蓝牙”；无法开始使用时，点“修复专用蓝牙”。" : "请确认蓝牙设备已插好，点击“修复专用蓝牙”后重试；仍然失败时恢复 Windows 蓝牙。",
+                !device.HasBackup ? "当前无法用备份恢复 Windows 蓝牙或修复专用驱动。" : device.RebootRequired ? "Windows 尚未完成驱动切换。请在本页底部右侧点击“修复专用蓝牙”，先释放旧连接并重新启用设备。" : device.Healthy ? "专用驱动已启用，可用于进阶模式。此设备暂时无法连接 Windows 蓝牙键盘、鼠标或耳机。" : "请确认蓝牙设备已插好，点击“修复专用蓝牙”后重试。",
                 false, device.HasBackup, "专用接收已启用", device.HasBackup ? "恢复系统蓝牙" : "没有可用恢复备份");
         if (device.RebootRequired)
             return new("Windows 驱动尚未生效", "Windows 尚未完成驱动切换。请在本页底部右侧点击“修复 Windows 蓝牙”，先释放旧连接并重新启用设备；仍不能完成时再按最终提示重启电脑。", false, false, "驱动尚未就绪", "等待恢复完成");

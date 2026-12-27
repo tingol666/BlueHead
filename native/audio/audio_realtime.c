@@ -31,13 +31,14 @@ MixRoute *bh_mix_route_create(Mixer *, uint32_t);
 void bh_mix_route_free(MixRoute *);
 uint32_t bh_mix_route_latency(MixRoute *);
 int bh_mix_render_route(MixRoute *, float *, uint32_t, float);
+void bh_mix_speaker_reset(MixRoute *);
 
 typedef struct {
   Mixer *mixer;
   MixRoute *route;
   uint32_t rate;
-  atomic_int halted;
-  int muted;
+  atomic_int halted, reset_edges;
+  int speakers;
   atomic_ullong calls, frames, statuses, errors, max_ticks;
   LARGE_INTEGER frequency;
 } Render;
@@ -60,6 +61,7 @@ API Render *bh_render_create(Mixer *mixer, uint32_t rate) {
   r->mixer = mixer;
   r->rate = rate;
   atomic_init(&r->halted, 0);
+  atomic_init(&r->reset_edges, 0);
   atomic_init(&r->calls, 0);
   atomic_init(&r->frames, 0);
   atomic_init(&r->statuses, 0);
@@ -74,9 +76,22 @@ API Render *bh_render_create(Mixer *mixer, uint32_t rate) {
   return r;
 }
 
+/* Explicit endpoint contract. Low-level render clients use hard digital
+ * silence for mute; speaker smoothing must never reach a capture bridge. */
+API Render *bh_render_speakers_create(Mixer *mixer, uint32_t rate) {
+  Render *r = bh_render_create(mixer, rate);
+  if (r) {
+    r->speakers = 1;
+    bh_mix_speaker_reset(r->route);
+  }
+  return r;
+}
+
 API void bh_render_halt(Render *r) {
-  if (r)
+  if (r) {
     atomic_store_explicit(&r->halted, 1, memory_order_release);
+    if (r->speakers) atomic_store_explicit(&r->reset_edges, 1, memory_order_release);
+  }
 }
 API void bh_render_resume(Render *r) {
   if (r)
@@ -116,6 +131,9 @@ static int render_process(Render *r, float *output, uint32_t frames) {
     memset(output, 0, frames * 2 * sizeof(float));
     return 0;
   }
+  if (atomic_load_explicit(&r->reset_edges, memory_order_acquire) &&
+      atomic_exchange_explicit(&r->reset_edges, 0, memory_order_acq_rel))
+    bh_mix_speaker_reset(r->route);
   return bh_mix_render_route(r->route, output, frames, bh_mix_master_value(r->mixer));
 }
 

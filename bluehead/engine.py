@@ -193,7 +193,7 @@ class Engine:
                 self.emit('shared_devices', devices=future.result(), running=False, scanning=False)
             except Exception:
                 logging.exception('Windows paired source discovery failed')
-                self.emit('shared_status', message='Windows 音频设备暂未读取完成，请点击“重新检测”。', scanning=False)
+                self.emit('shared_status', message='Windows 音频设备暂未读取完成，请点击“重新检测”。', running=False, scanning=False)
             finally:
                 self.shared_scan_lock.release()
         from .native import scan_sources
@@ -201,7 +201,7 @@ class Engine:
             self.shared_actor.submit(scan_sources(directory=self.directory, stop_key=stop_key)).add_done_callback(scanned)
         except OSError:
             self.shared_scan_lock.release()
-            self.emit('shared_status', message='Windows 音频控制暂未准备，请重新打开软件。', scanning=False)
+            self.emit('shared_status', message='Windows 音频控制暂未准备，请重新打开软件。', running=False, scanning=False)
 
     def remap_saved_audio(self, settings):
         from .endpoints import find_endpoint

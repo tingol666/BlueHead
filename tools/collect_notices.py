@@ -51,10 +51,10 @@ for distribution in sorted(metadata.distributions(), key=lambda d: d.metadata["N
                 destination = licenses / name / file.name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
-(root / "requirements.lock.txt").write_text("\n".join(lines) + "\n", "utf-8")
+(root / "requirements.lock.txt").write_text("\n".join(lines) + "\n", "utf-8", newline="\n")
 (root / "requirements-runtime.lock.txt").write_text("\n".join(
     line for line in lines if line.split("==")[0].split(" @ ")[0].lower().replace("_", "-") not in development_only
-) + "\n", "utf-8")
+) + "\n", "utf-8", newline="\n")
 firmware = json.loads((root / "vendor/intel-firmware/origin.json").read_text("utf-8"))
 records.append({"name": "intel-bluetooth-firmware", "version": firmware['firmware_version'],
                 "license": "Redistributable binary firmware; see LICENCE.ibt_firmware", "scope": "optional-runtime",
@@ -65,7 +65,7 @@ records.append({"name": "realtek-bluetooth-firmware", "version": firmware['revis
 lhdc = json.loads((root / "vendor/lhdc5-decoder/origin.json").read_text("utf-8"))
 records.append({"name": "lhdc5-decoder", "version": lhdc["commit"][:12], "revision": lhdc["commit"],
                 "license": lhdc["license"], "scope": "runtime-native", "project_urls": [lhdc["repository"]]})
-(root / "dependencies.json").write_text(json.dumps(records, ensure_ascii=False, indent=2), "utf-8")
+(root / "dependencies.json").write_text(json.dumps(records, ensure_ascii=False, indent=2), "utf-8", newline="\n")
 assets = root / "bluehead/assets"
 library_records = {}
 with os.add_dll_directory(str(assets)):

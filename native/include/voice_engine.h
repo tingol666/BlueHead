@@ -61,6 +61,8 @@ BH_VOICE_API int bh_voice_encode(bh_voice *voice, const int16_t *pcm, uint32_t s
  * S16 quantization for LC3; CVSD/mSBC quantize only at their codec boundary. */
 BH_VOICE_API int bh_voice_encode_f32(bh_voice *voice, const float *pcm, uint32_t samples,
                                      uint8_t *wire, uint32_t capacity);
+/* Encoder worker only. Preserve H2 numbering, RX state and the duplex clock. */
+BH_VOICE_API int bh_voice_clear_tx_history(bh_voice *voice);
 /* Returns complete received/concealed frames queued, or <0 for bad arguments.
  * packet_status is HCI packet status 0..3; nonzero marks those bytes damaged.
  * Explicit data-less losses should use conceal; their duration cannot be

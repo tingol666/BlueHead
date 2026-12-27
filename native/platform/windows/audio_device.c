@@ -58,6 +58,7 @@ struct BhAudioDevice {
   atomic_ullong callbacks, frames, errors, max_ticks, notifications;
   atomic_ullong previous_tick, max_gap, max_excess, gap_events;
   atomic_uint previous_frames;
+  atomic_uint capture_gate;
   LARGE_INTEGER frequency;
   atomic_uintptr_t ready_event;
 };
@@ -133,7 +134,7 @@ BH_DEVICE_API BhDeviceContext *bh_device_context_create(const wchar_t *path, int
     if (!p)                                                                                        \
       goto missing;                                                                                \
   } while (0)
-  LOAD(render_create, "bh_render_create");
+  LOAD(render_create, "bh_render_speakers_create");
   LOAD(render_process, "bh_render_process");
   LOAD(render_free, "bh_render_free");
   LOAD(render_value, "bh_render_value");
@@ -220,6 +221,12 @@ static void process_audio(BhAudioDevice *stream, const float *input, float *outp
     if (excess > 2000)
       atomic_fetch_add_explicit(&stream->gap_events, 1, memory_order_relaxed);
   }
+  if (stream->direction == BH_CAPTURE) {
+    /* A physical period can straddle unmute. Silence it once. A new mute wins. */
+    unsigned gate = atomic_load(&stream->capture_gate);
+    if (gate) input = NULL;
+    if (gate == 2) atomic_compare_exchange_strong(&stream->capture_gate, &gate, 0);
+  }
   uint32_t at = 0;
   while (at < count) {
     uint32_t take = count - at < CHUNK ? count - at : CHUNK;
@@ -266,6 +273,7 @@ static BhAudioDevice *allocate_stream(BhDeviceContext *context, uint32_t directi
   atomic_init(&stream->ready_event, 0);
   atomic_init(&stream->previous_tick, 0);
   atomic_init(&stream->previous_frames, 0);
+  atomic_init(&stream->capture_gate, 0);
   atomic_init(&stream->max_gap, 0);
   atomic_init(&stream->max_excess, 0);
   atomic_init(&stream->gap_events, 0);
@@ -489,6 +497,11 @@ BH_DEVICE_API int bh_device_read(BhAudioDevice *stream, int16_t *output, uint32_
   if (!stream || stream->direction != BH_CAPTURE || !output || !capacity || capacity > MAX_FRAMES)
     return MA_INVALID_ARGS;
   return stream->owner->capture_read(stream->state, output, capacity);
+}
+BH_DEVICE_API void bh_device_capture_block(BhAudioDevice *stream, int blocked) {
+  if (!stream || stream->direction != BH_CAPTURE) return;
+  atomic_store(&stream->capture_gate, blocked ? 1u : 2u);
+  stream->owner->capture_reset(stream->state);
 }
 BH_DEVICE_API int bh_device_read_f32(BhAudioDevice *stream, float *output, uint32_t capacity) {
   if (!stream || stream->direction != BH_CAPTURE || !output || !capacity || capacity > MAX_FRAMES)

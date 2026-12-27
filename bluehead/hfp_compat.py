@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-from bumble import hfp, sdp
+from bumble import hfp, rfcomm, sdp
 
 
 MAX_AT_BUFFER = 16 * 1024
@@ -54,6 +54,55 @@ class _PeerQueue(asyncio.Queue):
         if item is None and self.full():
             self.get_nowait()
         return super().put_nowait(item)
+
+
+def observe_remote_disconnect(dlc):
+    """Complete peer DISC locally, scoped to this HFP channel.
+
+    The pinned RFCOMM implementation acknowledges a peer DISC but only
+    removes a DLC and signals CLOSE for a locally initiated disconnect.
+    Leave framing, UA generation and other profile instances to Bumble.
+    """
+    mux = dlc.multiplexer
+
+    def finish(channel):
+        if mux.dlcs.get(channel.dlci) is not channel:
+            return
+        if channel.state not in (rfcomm.DLC.State.CONNECTED, rfcomm.DLC.State.DISCONNECTING):
+            return
+        channel.change_state(rfcomm.DLC.State.DISCONNECTED)
+        pending, channel.disconnection_result = channel.disconnection_result, None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+        mux.on_dlc_disconnection(channel)
+        channel.emit(channel.EVENT_CLOSE)
+
+    acknowledge = dlc.on_disc_frame
+
+    def peer_closed(frame):
+        acknowledge(frame)
+        # With crossed DISC requests each side still owes the other a UA.
+        if dlc.state == rfcomm.DLC.State.CONNECTED:
+            finish(dlc)
+
+    dlc.on_disc_frame = peer_closed
+    dlc._bluehead_hfp = True
+    if getattr(mux, "_bluehead_observes_disc", False):
+        return
+    acknowledge_mux = mux.on_disc_frame
+
+    def peer_closed_mux(frame):
+        acknowledge_mux(frame)
+        pending, mux.disconnection_result = mux.disconnection_result, None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+        # An incoming mux can outlive its first HFP session.
+        for channel in tuple(mux.dlcs.values()):
+            if getattr(channel, "_bluehead_hfp", False):
+                finish(channel)
+
+    mux.on_disc_frame = peer_closed_mux
+    mux._bluehead_observes_disc = True
 
 
 class HandsFreeProtocol(hfp.HfProtocol):

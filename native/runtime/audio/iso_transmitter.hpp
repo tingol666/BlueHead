@@ -22,14 +22,16 @@ class IsoTransmitter {
   };
   struct Frame {
     std::array<uint8_t,800> bytes{};
+    uint64_t input_policy=0;
     uint32_t epoch=0, size=0;
     uint16_t sequence=0;
     uint64_t deadline=0;
   };
   Api &api;
   void *uplink;
-  const std::atomic<float> &mic_gain, &pc_gain, &peer_gain;
-  const std::atomic<bool> &muted;
+  const std::atomic<float> &peer_gain;
+  const std::atomic<uint64_t> &policy;
+  std::array<uint8_t,800> quiet{};
   std::unique_ptr<Functions> functions;
   bh_lc3_stream *encoder=nullptr;
   uint32_t rate=0, duration=0, octets=0, blocks=0, samples=0;
@@ -55,6 +57,7 @@ class IsoTransmitter {
     Priority priority;
     std::array<float,960> pcm{};
     Frame frame;
+    uint64_t encoder_policy=policy.load();
     uint64_t next=0;
     uint16_t sequence=0;
     const uint64_t nominal=frequency()*duration*blocks/1000000;
@@ -79,7 +82,11 @@ class IsoTransmitter {
         sequence=uint16_t(sequence+skipped);next+=skipped*interval;expired+=skipped;
         require(functions->reset(encoder)==0,"LC3 source reset failed");resets++;
       }
-      api.bh_up_gain(uplink,mic_gain.load(),pc_gain.load(),muted?0.0f:peer_gain.load(),muted.load());
+      frame.input_policy=policy.load();
+      if(frame.input_policy!=encoder_policy) {
+        require(functions->reset(encoder)==0,"LC3 source reset failed");
+        encoder_policy=frame.input_policy;
+      }
       auto count=samples*blocks;
       if(api.bh_up_read_f32(uplink,pcm.data(),count)!=int(count)) {errors++;next+=interval;continue;}
       frame.epoch=epoch;frame.sequence=sequence++;frame.size=octets*blocks;
@@ -95,15 +102,21 @@ class IsoTransmitter {
     }
   }
 public:
-  IsoTransmitter(Api &a,void *up,const std::atomic<float> &mic,const std::atomic<float> &pc,
-                 const std::atomic<float> &peer,const std::atomic<bool> &mute)
-    :api(a),uplink(up),mic_gain(mic),pc_gain(pc),peer_gain(peer),muted(mute) {require(bool(wake),"LC3 source event unavailable");}
+  IsoTransmitter(Api &a,void *up,const std::atomic<float> &peer,const std::atomic<uint64_t> &input_policy)
+    :api(a),uplink(up),peer_gain(peer),policy(input_policy) {require(bool(wake),"LC3 source event unavailable");}
   ~IsoTransmitter() {retire();}
   void prepare(uint32_t hz,uint32_t dt,uint32_t bytes,uint32_t count,uint32_t generation,uint16_t pending_parent=0xffff) {
     require(generation && count>=1 && count<=2 && !prepared(),"LC3 source still owns the microphone");
     auto f=std::make_unique<Functions>(api.voice);
     std::unique_ptr<bh_lc3_stream,decltype(f->destroy)> candidate(f->create(hz,dt,1,bytes,BH_LC3_ENCODE),f->destroy);
     require(candidate!=nullptr,"Unsupported LC3 microphone configuration");
+    std::array<float,480> zero{};
+    auto n=uint32_t(uint64_t(hz)*dt/1000000);
+    require(n && n<=zero.size() && bytes<=quiet.size()/count,"Invalid LC3 capture dimensions");
+    for(unsigned i=0;i<count;++i)
+      require(f->encode(candidate.get(),zero.data(),n,quiet.data()+i*bytes,bytes)>=0,
+              "Cannot prepare silent LC3 packet");
+    require(f->reset(candidate.get())==0,"LC3 source reset failed");
     auto prepared_timer=std::make_unique<Timer>();
     rate=hz;duration=dt;octets=bytes;blocks=count;samples=hz*dt/1000000;
     functions=std::move(f);encoder=candidate.release();timer=std::move(prepared_timer);epoch=generation;
@@ -149,7 +162,10 @@ public:
       Frame frame;bool ready=false;
       for(unsigned i=0;i<8 && queue.pop(frame);++i) {
         if(frame.epoch!=e || ticks()>frame.deadline) {expired++;continue;}
-        ready=fragmenter.start(e,frame.sequence,frame.bytes.data(),frame.size);wire_deadline=frame.deadline;break;
+        const uint64_t current=policy.load();
+        const bool silent=frame.input_policy!=current || (current&3)==3;
+        ready=fragmenter.start(e,frame.sequence,silent?quiet.data():frame.bytes.data(),frame.size);
+        wire_deadline=frame.deadline;break;
       }
       if(!ready) return 0;
     }

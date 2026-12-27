@@ -9,7 +9,7 @@ Pinned commit e1fe43c9b44be0d974a6fd533ac6d494fc50510a. The application adapts
 its A2DP/HFP examples. windows_usb.py includes the USB transport with identified
 BlueHead owned-buffer, cancellation, and lifetime fixes. No venv-only patches.
 
-FFmpeg 9.0.2: LGPL-2.1-or-later. https://ffmpeg.org/
+FFmpeg 9.0.3: LGPL-2.1-or-later. https://ffmpeg.org/
 Unmodified audio-only build without GPL codecs. Runtime uses replaceable
 avcodec-63.dll, avutil-61.dll and swresample-7.dll in app/engine/_internal.
 The release engine does not use PyAV. Exact release source, hashes, license and
@@ -70,7 +70,7 @@ Versions/hashes are locked in desktop/**/packages.lock.json; notices are in
 licenses/wpf-ui, licenses/wpf-ui-abstractions and licenses/dotnet.
 Windows .NET Framework 4.8 is a system prerequisite, not bundled.
 
-Python 3.13.3 runtime: PSF license and bundled component notices are retained in
+Python 3.13.17 runtime: PSF license and bundled component notices are retained in
 licenses/python/LICENSE.txt. PyInstaller 6.22.3 bootloader/runtime hook terms and
 bootloader exception are retained in licenses/pyinstaller/COPYING.txt.
 

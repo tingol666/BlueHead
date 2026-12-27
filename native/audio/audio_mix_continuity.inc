@@ -35,6 +35,46 @@ static float continuity_gate(Input *s, float target) {
     s->gate = fmaxf(target, s->gate - 100.0f / (s->render_rate ? s->render_rate : 48000));
   return s->gate;
 }
+/* Smooth a discontinuity at the speakers without reading even one unsent
+ * sample from the old stream. The only state is the last stereo point and
+ * a one-millisecond half-cosine, including across very short callbacks. */
+static void speaker_release(MixRoute *route, BhSpeakerEdge *e, double *bus,
+                            float *output, uint32_t count) {
+  if (!e->left && (e->last[0] != 0 || e->last[1] != 0))
+    e->left = route->repair_length;
+  for (uint32_t j=0; j<count && e->left; ++j) {
+    double scale = 1. - route->repair_weight[route->repair_length - e->left--];
+    for (int ch=0; ch<2; ++ch) {
+      double v = e->last[ch]*scale;
+      if (bus) bus[2*j+ch] += v;
+      else if (output) output[2*j+ch] = (float)v;
+    }
+  }
+  if (!e->left) e->last[0] = e->last[1] = 0;
+}
+static void speaker_source(Mixer *m, MixRoute *route, int i, uint32_t count, float gain,
+                           float master, int emptied) {
+  Input *s = &m->input[i];
+  if (!route->speakers || !count) {
+    bhq_source(&s->quality, m->scratch, m->accumulated, m->delayed, count, gain);
+    return;
+  }
+  BhSpeakerEdge *e = &route->edges[i];
+  if (e->slot != s->slot_id || !master) {
+    memset(e,0,sizeof(*e));
+    e->slot = s->slot_id;
+  }
+  uint32_t end = (count-1)*2;
+  double l = m->delayed[end], r = m->delayed[end+1];
+  bhq_source(&s->quality, m->scratch, m->accumulated, m->delayed, count, gain);
+  if (!master) return;
+  if (emptied || !gain || e->left)
+    speaker_release(route, e, m->delayed, NULL, count);
+  else {
+    e->last[0] = m->delayed[end]-l;
+    e->last[1] = m->delayed[end+1]-r;
+  }
+}
 static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t count,
                              float master) {
   if (!m || !output || count > CAPACITY || !isfinite(master))
@@ -61,6 +101,10 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
     atomic_fetch_add(&s->readers, 1);
     if (!atomic_load(&s->active)) {
       atomic_fetch_sub(&s->readers, 1);
+      if (route->speakers && route->edges[i].slot) {
+        if (master) speaker_release(route, &route->edges[i], m->delayed, NULL, count);
+        if (!master || !route->edges[i].left) route->edges[i].slot = 0;
+      }
       continue;
     }
     BhRateKernel *kernel = route->kernel[i];
@@ -86,12 +130,20 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       bhq_source_clear(&s->quality);
     float gain = number(atomic_load(&s->gain)) * ((call >= 0 && call != i) ? .15f : 1);
     int enhanced = atomic_load_explicit(&s->continuity_mode, memory_order_acquire);
-    int framed = atomic_load_explicit(&s->gap_owner, memory_order_acquire) != BHT_GENERIC;
+    unsigned owner = atomic_load_explicit(&s->gap_owner, memory_order_acquire);
+    int framed = owner != BHT_GENERIC;
+    uint32_t interval = enhanced && owner == BHT_MEDIA
+                          ? atomic_load_explicit(&s->interval_view, memory_order_acquire) : 0;
+    uint32_t future = kernel->taps - kernel->centre - 1;
+    uint32_t jitter = enhanced ? atomic_load(&s->jitter_view) : 0;
+    uint32_t slack = jitter < interval/4 ? jitter : interval/4;
+    if (slack > source_rate/200) slack = source_rate/200;
     uint64_t w = atomic_load_explicit(&s->write, memory_order_acquire),
              trim = atomic_load_explicit(&s->trim, memory_order_acquire);
     if (trim > w)
       trim = w;
     unsigned epoch = atomic_load_explicit(&s->epoch, memory_order_acquire);
+    int emptied = epoch != s->seen_epoch && trim == w;
     unsigned control_generation = atomic_load(&s->control_generation);
     if (trim > s->cursor || epoch != s->seen_epoch) {
       if (trim > s->cursor) {
@@ -132,6 +184,24 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
        * Include its endpoint to avoid carrying fractional debt past a fence. */
       uint64_t boundary=first_pcm_boundary(s,s->cursor,expired+(expired<s->available));
       int barrier=boundary!=UINT64_MAX;
+      /* The render deadline passed, but it does not prove that an arriving
+       * unit contains late material. In a depleted regular stream, consuming
+       * all the new PCM as debt starves the next callback again. Keep one
+       * delivery interval plus filter support. An actual backlog still pays
+       * its debt and an explicit codec boundary always takes precedence. */
+      if (!barrier && interval) {
+        /* A large device quantum can drain nearly a whole unit immediately.
+         * Evaluate the reserve *after* this callback. Never require more
+         * than two deliveries; an actual burst must still shed late data. */
+        uint64_t reserve = interval + future + (uint32_t)ceil(fmin(native_count + slack, interval));
+        uint64_t headroom = s->available > reserve ? s->available-reserve : 0;
+        if (expired > headroom) {
+          expired = headroom;
+          atomic_fetch_add_explicit(&s->deadline_reserved, (uint64_t)s->deadline_debt - expired,
+                                    memory_order_relaxed);
+          s->deadline_debt = (double)expired;
+        }
+      }
       if (barrier) expired=boundary-s->cursor;
       s->cursor += expired;
       s->available -= expired;
@@ -140,6 +210,7 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       if (expired)
         s->history_count = 0;
       if (barrier) {
+        atomic_fetch_add_explicit(&s->deadline_fenced, (uint64_t)s->deadline_debt, memory_order_relaxed);
         s->phase=s->deadline_debt=0;
         if (s->last_fence!=s->cursor) {
           atomic_fetch_add(&s->fence_reanchors,1);
@@ -153,8 +224,17 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
     uint32_t target = s->target;
     if (enhanced) {
       uint32_t floor = atomic_load(&s->continuity_min), ceiling = atomic_load(&s->continuity_max);
+      /* A packetized queue oscillates by one full unit. Allow half a unit
+       * on either side of its mean plus one missed delivery and filter
+       * support. Cap the adjustment to four milliseconds, without changing
+       * the configured maximum, startup target or short-unit streams. */
+      if (interval && floor) {
+        uint32_t needed = interval + interval/2 + future;
+        if (needed > floor)
+          floor = needed-floor < source_rate/250 ? needed : floor+source_rate/250;
+      }
       uint64_t desired =
-          (uint64_t)floor + atomic_load(&s->jitter_view) + (uint64_t)ceil(native_count / 2);
+          (uint64_t)floor + jitter + (uint64_t)ceil(native_count / 2);
       if (desired > ceiling)
         desired = ceiling;
       if (!s->adaptive_target)
@@ -184,11 +264,12 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       if (observed_target < support)
         observed_target = support;
     }
+    retire_capture_padding(s, observed_target);
     if (s->buffering && s->available < observed_target) {
       atomic_fetch_add(&s->prefill, presented);
       atomic_fetch_add(&s->presentation, presented);
       consumer_publish(s, epoch, control_generation, 0, 0);
-      bhq_source(&s->quality, m->scratch, m->accumulated, m->delayed, count, gain);
+      speaker_source(m, route, i, count, gain, master, emptied);
       atomic_fetch_sub(&s->readers, 1);
       continue;
     }
@@ -265,6 +346,11 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       bhq_target(&audible_master,master,route->ramp);
     }
     for (; produced < count && (uint64_t)position < s->available; produced++, position += ratio) {
+      /* After an underrun the cursor may be exactly integral again. A lone
+       * unfiltered sample is not a recovery while all remaining data is the
+       * future wing of the FIR. Wait for an actual advance of the writer. */
+      if (!produced && interval && s->starve_frames && ratio != 1 && s->available <= future)
+        break;
       int offset = (int)position;
       double fraction = position - offset;
       float in[2], value[2];
@@ -324,7 +410,10 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       atomic_fetch_add(&s->underruns, 1);
       uint32_t missing = count - produced;
       if (framed) {
+        uint64_t prior_debt = (uint64_t)s->deadline_debt;
         s->deadline_debt += position - consumed + missing * ratio;
+        atomic_fetch_add_explicit(&s->deadline_due, (uint64_t)s->deadline_debt - prior_debt,
+                                  memory_order_relaxed);
         s->phase = 0;
       }
       if (produced > prefix)
@@ -355,8 +444,17 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
           m->scratch[j * 2 + 1] = value[1] * g;
         }
       }
-      if (!enhanced || s->starve_frames >= route->rate / 50 ||
-          s->deficit_frames >= route->rate / 50 || !s->continuity.count) {
+      uint32_t cutoff = route->rate / 50;
+      if (interval) {
+        /* A single missing delivery plus ordinary arrival jitter should not
+         * trigger another full prebuffer. Tolerate only observed jitter, up
+         * to a quarter of one unit (at most 5 ms). This is a stop threshold,
+         * not queued latency, and does not prolong the concealment envelope. */
+        uint32_t period_frames = (uint32_t)ceil((interval + future + slack) / kernel->ratio);
+        if (period_frames > cutoff) cutoff = period_frames;
+      }
+      if (!enhanced || s->starve_frames >= cutoff ||
+          s->deficit_frames >= cutoff || !s->continuity.count) {
         s->buffering = 1;
         s->recover_late = 1;
         s->deadline_debt = 0;
@@ -383,7 +481,7 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
     int was_ready = atomic_load(&s->consumer_ready) &&
                     atomic_load(&s->consumer_epoch) == epoch &&
                     atomic_load(&s->consumer_generation) == control_generation;
-    bhq_source(&s->quality, m->scratch, m->accumulated, m->delayed, count, gain);
+    speaker_source(m, route, i, count, gain, master, emptied);
     uint32_t support = ratio != 1 || s->phase != 0 || kernel->ratio > 1
                            ? kernel->taps - kernel->centre - 1 : 0;
     consumer_publish(s, epoch, control_generation, support,
@@ -393,6 +491,15 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
   }
   uint64_t before = m->quality.limited;
   bhq_process(&m->quality, m->delayed, m->accumulated, output, count, master);
+  if (route->speakers && count) {
+    BhSpeakerEdge *e = &route->edges[INPUTS];
+    if (!master) speaker_release(route, e, NULL, output, count);
+    else {
+      e->left = 0;
+      e->last[0] = output[2*count-2];
+      e->last[1] = output[2*count-1];
+    }
+  }
   m->limited_total += (m->quality.limited - before) * (double)BHT_RATE / route->rate;
   atomic_store(&m->limited, (uint64_t)m->limited_total);
   return 1;

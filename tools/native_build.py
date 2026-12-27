@@ -12,6 +12,11 @@ def includes(*extra):
     return [flag for path in (*INCLUDE_DIRS, *extra) for flag in ('-I', str(path))]
 
 
+def source_prefix_flags():
+    """Keep file/line references in vendor assertions without exposing the build directory."""
+    return [f'-ffile-prefix-map={prefix}=.' for prefix in dict.fromkeys((str(ROOT), ROOT.as_posix()))]
+
+
 def compiler(cxx=False):
     name = 'g++' if cxx else 'gcc'
     configured = os.environ.get('CXX' if cxx else 'CC')

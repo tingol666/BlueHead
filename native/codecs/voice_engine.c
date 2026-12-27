@@ -526,6 +526,25 @@ int bh_voice_encode_f32(bh_voice *v, const float *pcm, uint32_t samples, uint8_t
   bh_float_leave(environment);
   return result;
 }
+int bh_voice_clear_tx_history(bh_voice *v) {
+  if (!ready(v)) return -1;
+  if (v->codec == BH_VOICE_LC3_SWB) {
+    v->encoder = lc3_setup_encoder(7500, 32000, v->pcm_rate, v->encoder_memory);
+    return v->encoder ? 0 : -1;
+  }
+  if (v->downsample && speex_resampler_reset_mem(v->downsample)) return -1;
+  if (v->codec != BH_VOICE_MSBC) return 0;
+  /* SBC has no encoder flush. Shift silence through its analysis filter,
+   * without reopening the codec or touching the receive direction. */
+  float zero[BH_VOICE_FRAME_SAMPLES] = {0};
+  uint8_t sink[H2_BYTES];
+  uint32_t seq = v->tx_sequence;
+  uint64_t frames = v->stats.tx_frames;
+  int n = bh_voice_encode_f32(v, zero, v->frame_samples, sink, sizeof(sink));
+  v->tx_sequence = seq;
+  v->stats.tx_frames = frames;
+  return n == H2_BYTES ? 0 : -1;
+}
 int bh_voice_encode(bh_voice *v, const int16_t *pcm, uint32_t samples, uint8_t *wire,
                     uint32_t capacity) {
   if (!ready(v) || !pcm || samples != v->frame_samples)

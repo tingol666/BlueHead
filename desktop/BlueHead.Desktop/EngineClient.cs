@@ -166,6 +166,8 @@ public sealed class EngineClient : IDisposable
     }
     private async Task MonitorAsync(Session session)
     {
+        long staleAt = 0;
+        int missedProbes = 0;
         try
         {
             while (!session.Cancel.IsCancellationRequested && !session.Failed)
@@ -184,8 +186,18 @@ public sealed class EngineClient : IDisposable
                     if (now >= deadline) Fail(session, "接收停止超时，旧后台已终止。点击开始接收可重新连接设备。");
                     continue;
                 }
-                if ((double)(now - Interlocked.Read(ref session.LastPulse)) / Stopwatch.Frequency > limits.Unresponsive.TotalSeconds)
-                { Fail(session, "蓝牙后台长时间未响应，连接已清除。点击开始接收可恢复。"); continue; }
+                // Stopwatch includes time spent asleep. A stale timestamp on wake
+                // alone cannot distinguish a stalled process from an idle one.
+                // Only retire after two fresh probes have both gone unanswered.
+                var pulse = Interlocked.Read(ref session.LastPulse);
+                if ((double)(now - pulse) / Stopwatch.Frequency > limits.Unresponsive.TotalSeconds)
+                {
+                    if (pulse != staleAt) { staleAt = pulse; missedProbes = 0; }
+                    if (missedProbes >= 2 && pulse == Interlocked.Read(ref session.LastPulse))
+                    { Fail(session, "蓝牙后台长时间未响应，连接已清除。点击开始接收可恢复。"); continue; }
+                    missedProbes++;
+                }
+                else missedProbes = 0;
                 await WriteAsync(session, new { command = "heartbeat" }).ConfigureAwait(false);
             }
         }

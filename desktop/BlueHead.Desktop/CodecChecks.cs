@@ -58,7 +58,7 @@ internal static partial class Program
         tooltip.PlacementTarget = window.CodecSettingsButton;
         tooltip.IsOpen = true; Pump();
         var tooltipText = (TextBlock)tooltip.Content;
-        checks["codec_settings_chinese_tooltip_uses_text_font_and_fits"] = tooltipText.Text == "连接与编码：LE Audio 偏好、允许的编码与首选编码" && tooltip.FontFamily.Source.Contains("Microsoft YaHei UI") && tooltipText.FontFamily.Source.Contains("Microsoft YaHei UI") && tooltipText.ActualWidth > 150 && tooltipText.ActualHeight >= 13;
+        checks["codec_settings_chinese_tooltip_uses_text_font_and_fits"] = tooltipText.Text == "连接与编码：选择允许的媒体编码、首选编码和参数" && tooltip.FontFamily.Source.Contains("Microsoft YaHei UI") && tooltipText.FontFamily.Source.Contains("Microsoft YaHei UI") && tooltipText.ActualWidth > 150 && tooltipText.ActualHeight >= 13;
         CaptureControl(tooltip, "codec-settings-tooltip.png");
         tooltip.IsOpen = false; Pump();
         checks["codec_reference_labels_fit_compact_home_picker"] = window.CodecPicker.Items.OfType<ComboBoxItem>().All(item =>
@@ -158,10 +158,13 @@ internal static partial class Program
         window.ApplyCodecProfile("aac").GetAwaiter().GetResult();
         var firstReply = window.SelfTestCommands.Last(item => item.Text("command") == "preferences").Number("request_id");
         window.TrayToggle.IsChecked = !window.TrayToggle.IsChecked; window.FlushSettings().GetAwaiter().GetResult();
+        checks["tray_preference_does_not_reconfigure_the_radio"] = window.SelfTestCommands.Last(item => item.Text("command") == "preferences").Number("request_id") == firstReply;
+        window.AutoReconnectToggle.IsChecked = !window.AutoReconnectToggle.IsChecked;
+        window.FlushSettings().GetAwaiter().GetResult();
         var secondReply = window.SelfTestCommands.Last(item => item.Text("command") == "preferences").Number("request_id");
         Message(new { protocol = 1, @event = "preferences", request_id = secondReply, success = true, reconnect_required = false, restart_required = false, message = "最新设置已保存" });
         Message(new { protocol = 1, @event = "preferences", request_id = firstReply, success = true, reconnect_required = true, restart_required = false, message = "较早设置已保存" });
-        checks["older_success_keeps_reconnect_requirement_without_overwriting_latest_save_status"] = window.CodecReconnectNotice.IsVisible && window.SettingsHint.Text == "最新设置已保存";
+        checks["older_success_keeps_reconnect_requirement_without_overwriting_latest_save_status"] = secondReply != firstReply && window.CodecReconnectNotice.IsVisible && window.SettingsHint.Text == "最新设置已保存";
         window.OpenCodecPolicy(); Pump(); policy = window.PolicyWindow!;
         Choose(window.CodecPicker, "aptx"); window.FlushSettings().GetAwaiter().GetResult();
         checks["open_policy_tracks_home_preference_changes"] = Equals(((ComboBoxItem)policy.PreferencePicker.SelectedItem).Tag, "aptx");

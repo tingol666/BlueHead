@@ -13,6 +13,8 @@ local/
 archive/
 desktop/**/bin/
 desktop/**/obj/
+installer/**/bin/
+installer/**/obj/
 *.user
 *.suo
 *.dmp

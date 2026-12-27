@@ -11,16 +11,25 @@ internal static partial class Program
         double now = 0;
         MediaHealthTracker NewTracker() { now = 0; return new() { Clock = () => now }; }
         JsonElement Sample(long packets, long lost = 0, bool playing = true, string codec = "ldac", string protocol = "A2DP",
-            long errors = 0, long dropped = 0, long concealed = 0, bool protectedAudio = false, double pps = 100) => JsonSerializer.SerializeToElement(new
+            long errors = 0, long dropped = 0, long concealed = 0, bool protectedAudio = false, double pps = 100,
+            long underruns = 0, long rebuffer = 0) => JsonSerializer.SerializeToElement(new
             {
                 codec, protocol, rate = codec is "aac" or "lc3" ? 48000 : 96000, channels = 2, depth = 0, packets,
                 lost_packets = lost, decode_errors = errors, dropped_packets = dropped, malformed_packets = 0,
                 expired_packets = 0, sync_errors = 0, errors, dropped, concealed_blocks = concealed,
+                underruns, rebuffer_events = rebuffer,
                 playing, packets_per_second = pps, selected = true, @protected = protectedAudio
             });
         void Bad(MediaHealthTracker tracker, int start = 0, int end = 5)
         { for (var i = start; i <= end; i++) { now = i; tracker.Observe("peer", Sample(i * 100, i * 5)); } }
         var tracker = NewTracker();
+        for (var i = 0; i <= 4; i++) { now = i; tracker.Observe("local", Sample(i*50, underruns: 40+i)); }
+        checks["isolated_playback_gaps_do_not_trigger_codec_advice"] = !tracker.HasPlaybackWarning && !tracker.WarningKeys.Any();
+        now = 5; tracker.Observe("local", Sample(250, underruns: 45));
+        checks["local_deadline_warning_independent_of_transport"] = tracker.PlaybackWarning("local") && !tracker.IsWarning("local");
+        for (var i = 6; i <= 10; i++) { now = i; tracker.Observe("local", Sample(i*50, underruns: 45)); }
+        checks["local_deadline_warning_recovers_with_clean_playback"] = !tracker.HasPlaybackWarning;
+        tracker = NewTracker();
         for (var i = 0; i <= 12; i++) { now = i; tracker.Observe("peer", Sample(i * 100 + 50000, 5000)); }
         checks["media_health_uses_deltas_not_lifetime_loss_totals"] = !tracker.IsWarning("peer");
         tracker = NewTracker();

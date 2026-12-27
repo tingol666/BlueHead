@@ -18,6 +18,47 @@ typedef struct {
   double peak;
   int valid;
 } BhAudioArrival;
+/* Producer-only evidence for a regular media delivery unit. Keep this separate
+ * from codec loss evidence: a delayed arrival can never authorize making PCM.
+ * Positions here count decoded 48 kHz-equivalent frames, never RTP ticks. */
+typedef struct {
+  uint64_t start;
+  uint32_t unit, count, stable, render_grace;
+} BhMediaCadence;
+static inline void bht_cadence(BhMediaCadence *h, const BhAudioArrival *last,
+                               uint64_t position, uint64_t receipt, uint64_t frequency,
+                               uint32_t uncertain) {
+  const BhMediaCadence empty = {0, 0, 0, 0, 0};
+  if (uncertain || !last->valid || !frequency || !receipt || receipt < last->arrival ||
+      position <= last->position || receipt-last->arrival > frequency/10) {
+    /* Break the observation window even when a prior estimate happened to
+     * match. Repeated/compound gaps must qualify again. */
+    *h = empty;
+    return;
+  }
+  uint64_t delta = position-last->position;
+  if (delta < BHT_RATE/100 || delta > BHT_RATE*32u/1000u) {
+    *h = empty;
+    return;
+  }
+  /* Rounding a non-integral sample rate onto the canonical clock can change
+   * successive increments by one frame. Do not let that tolerance walk. */
+  if (!h->unit || delta+1 < h->unit || delta > h->unit+1) {
+    *h = empty;
+    h->unit = (uint32_t)delta;
+  }
+  if (!h->count) h->start = last->arrival;
+  if (++h->count == 8) {
+    double elapsed = (double)(receipt-h->start) * BHT_RATE / frequency;
+    /* A single late delivery can invalidate timing evidence without changing
+     * the observed size of *real* packets. Drop the extra decoder budget at
+     * once. Only the render-side guard may survive one marginal window. */
+    const double skew = elapsed/h->unit - 8.;
+    h->render_grace = h->stable && skew > 1. && skew <= 1.5;
+    h->stable = fabs(skew) <= 1.;
+    h->count = 0;
+  }
+}
 static inline uint64_t bht_scale(uint64_t frames, uint32_t from, uint32_t to) {
   return frames / from * to + frames % from * to / from;
 }

@@ -31,6 +31,7 @@ Command = avc.CommandFrame.CommandType
 Pdu = avrcp.PduId
 Event = avrcp.EventId
 Key = avc.PassThroughFrame.OperationId
+NO_TRACK_UID = b"\xff" * 8
 MEDIA_KEYS = {"play": Key.PLAY, "pause": Key.PAUSE, "stop": Key.STOP,
               "next": Key.FORWARD, "previous": Key.BACKWARD}
 
@@ -192,6 +193,7 @@ class Peer:
         self.next_media_probe = 0.0
         self.metadata_revision = 0
         self.track_revision = self.status_revision = 0
+        self.track_uid = None
         self.metadata_track_revision = -1
         self.supported_events = set()
         self.readable_status = self.readable_metadata = False
@@ -239,6 +241,7 @@ class Peer:
         self.readable_status = self.readable_metadata = False
         self.metadata_uncertain = False
         self.bootstrap_done = False
+        self.track_uid = None
         self.next_media_probe = 0.0
         self.publish(connected=True, controls=True, control_session=uuid.uuid4().hex)
         self.spawn(self.bootstrap())
@@ -262,6 +265,10 @@ class Peer:
             if task is not current and task is not self.retry_task:
                 task.cancel()
         self.metadata_task = None
+        self.metadata_revision += 1
+        self.metadata_dirty = False
+        self.status_task = None
+        self.bootstrap_done = False
         self.publish(connected=False, controls=False, control_session="", title="", artist="", album="", duration_ms=None,
                      position_ms=None, playback_status="unknown")
 
@@ -539,6 +546,10 @@ class Peer:
         transaction = self.pending.get(label)
         if transaction is None:
             return
+        if transaction.changed is None and transaction.future.done():
+            # Retiring a one-shot request runs on the next loop turn. A
+            # duplicate tail must not append or schedule another abort.
+            return
         if isinstance(frame, avc.PassThroughResponseFrame) and transaction.pdu is None:
             if (frame.operation_id, frame.state_flag) != transaction.key_event:
                 return
@@ -600,6 +611,7 @@ class Peer:
             transaction.future.set_result((frame.response, parameters))
 
     async def bootstrap(self):
+        channel = self.channel
         supported = set()
         try:
             parameters = await self.request(Pdu.GET_CAPABILITIES, b"\x03")
@@ -607,6 +619,8 @@ class Peer:
                 supported = set(parameters[2:])
         except (AvrcpError, TimeoutError):
             pass
+        if channel is None or self.channel is not channel:
+            return
         self.supported_events = supported
         for event in (Event.PLAYBACK_STATUS_CHANGED, Event.TRACK_CHANGED, Event.NOW_PLAYING_CONTENT_CHANGED,
                       Event.ADDRESSED_PLAYER_CHANGED, Event.PLAYBACK_POS_CHANGED):
@@ -616,9 +630,18 @@ class Peer:
             await self.refresh_status()
         except (AvrcpError, TimeoutError, ValueError):
             pass
-        self.refresh_metadata()
+        if self.channel is not channel:
+            return
+        self._initial_metadata()
         self.bootstrap_done = True
         self.spawn(self.poll_missing_notifications())
+
+    def _initial_metadata(self):
+        # Track, player and status replies may arrive in any order. An
+        # initial subscription response is a snapshot, not another change.
+        # One request owns this read even if the player replies in fragments.
+        if self.metadata_task is None and self.track_uid != NO_TRACK_UID:
+            self.refresh_metadata()
 
     def schedule_status(self):
         if self.status_task is None or self.status_task.done():
@@ -632,7 +655,7 @@ class Peer:
         if not self.channel or not self.bootstrap_done or now < self.next_media_probe:
             return
         self.next_media_probe = now + 3
-        if not self.readable_metadata:
+        if not self.readable_metadata and (self.metadata_task is None or self.metadata_task.done()):
             self.refresh_metadata()
         if not self.readable_status:
             self.schedule_status()
@@ -670,7 +693,7 @@ class Peer:
         duration, position, status = struct.unpack(">IIB", data)
         self.readable_status = True
         update = {}
-        if track_revision == self.track_revision:
+        if track_revision == self.track_revision and self.track_uid != NO_TRACK_UID:
             update.update(duration_ms=None if duration == 0xFFFFFFFF else duration,
                           position_ms=None if position == 0xFFFFFFFF else position)
         if status_revision == self.status_revision:
@@ -713,26 +736,40 @@ class Peer:
             value = int.from_bytes(data[1:], "big")
             self.publish(position_ms=None if value == 0xFFFFFFFF else value)
         elif data[0] == Event.TRACK_CHANGED and len(data) == 9:
-            if changed or data[1:] == b"\xff" * 8:
+            uid = bytes(data[1:])
+            changed = changed or (self.track_uid is not None and self.track_uid != uid)
+            self.track_uid = uid
+            if changed or uid == NO_TRACK_UID:
                 self.track_revision += 1
-            if data[1:] == b"\xff" * 8:
+            if uid == NO_TRACK_UID:
                 self.metadata_revision += 1
                 self.metadata_dirty = self.metadata_uncertain = self.readable_metadata = False
                 self.publish(title="", artist="", album="", duration_ms=None, position_ms=None)
+            elif changed:
+                self.publish(position_ms=None, duration_ms=None)
+                if self.readable_status:
+                    self.schedule_status()
+                self.refresh_metadata(invalidate_on_failure=True)
             else:
-                if changed:
-                    self.publish(position_ms=None, duration_ms=None)
-                    if self.readable_status:
-                        self.schedule_status()
-                self.refresh_metadata(invalidate_on_failure=changed)
+                self._initial_metadata()
         elif data[0] in (Event.NOW_PLAYING_CONTENT_CHANGED, Event.ADDRESSED_PLAYER_CHANGED):
-            if changed and data[0] == Event.ADDRESSED_PLAYER_CHANGED:
+            if not changed:
+                self._initial_metadata()
+                return
+            if data[0] == Event.ADDRESSED_PLAYER_CHANGED:
+                self.track_uid = None
                 self.publish(control_session=uuid.uuid4().hex, controls=True, title="", artist="", album="",
                              duration_ms=None, position_ms=None, playback_status="unknown")
                 self.schedule_status()
-            self.refresh_metadata(invalidate_on_failure=changed)
+            self.refresh_metadata(invalidate_on_failure=True)
 
     def refresh_metadata(self, *, invalidate_on_failure=False):
+        if self.track_uid == NO_TRACK_UID:
+            # Some targets still return the last title while explicitly
+            # reporting no current item. Keep that stale session out of SMTC.
+            if Event.TRACK_CHANGED in self.supported_events:
+                return
+            self.track_uid = None
         self.metadata_revision += 1
         self.metadata_dirty = True
         self.metadata_uncertain |= invalidate_on_failure

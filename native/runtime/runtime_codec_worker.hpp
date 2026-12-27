@@ -4,7 +4,9 @@
 #include "runtime_common.hpp"
 namespace bh {
 struct CodecShared {
-  uint32_t magic = 0x42484346, layout_version = 2, layout_bytes = 0;
+  static constexpr uint32_t layout = 3, feed = 1, restart_and_feed = 2;
+  static constexpr int32_t fatal = -127;
+  uint32_t magic = 0x42484346, layout_version = layout, layout_bytes = 0;
   uint32_t operation = 0, size = 0, frames = 0;
   int32_t result = 0;
   uint32_t rate = 48000, channels = 2, codec = 5, depth = 16, test_fault = 0;
@@ -72,12 +74,12 @@ public:
   }
   void inject_fault(uint32_t mode) { shared->test_fault=mode; } // Offline caller only.
   uint32_t feed(const uint8_t *p, uint32_t n, float *out, uint8_t *fence, uint64_t *stats,
-                uint32_t free_frames, uint32_t remaining_frames, uint32_t &uncertain) {
+                uint32_t free_frames, uint32_t remaining_frames, uint32_t &uncertain, bool restart) {
     require(n && n <= shared->packet.size(), "Invalid isolated codec packet");
     std::memcpy(shared->packet.data(), p, n);
     shared->size = n;
     shared->free_frames = free_frames; shared->remaining_frames = remaining_frames;
-    shared->operation = 1;
+    shared->operation = restart ? CodecShared::restart_and_feed : CodecShared::feed;
     MemoryBarrier();
     SetEvent(request);
     HANDLE wait[] = {done, child.process};
@@ -86,9 +88,10 @@ public:
       throw std::runtime_error("Codec worker stalled");
     }
     MemoryBarrier();
-    require(shared->magic == 0x42484346 && shared->layout_version == 2 &&
+    require(shared->magic == 0x42484346 && shared->layout_version == CodecShared::layout &&
                 shared->layout_bytes == sizeof(CodecShared) && shared->frames <= 48064,
             "Codec worker ABI violation");
+    require(shared->result != CodecShared::fatal, "Codec worker unavailable");
     if (shared->result < 0)
       shared->frames = 0;
     std::memcpy(out, shared->pcm.data(), shared->frames * 2 * sizeof(float));
@@ -105,7 +108,7 @@ inline int codec_worker(HANDLE mapping, HANDLE request, HANDLE done, const fs::p
     return 2;
   void *decoder = nullptr;
   try {
-    require(s->magic == 0x42484346 && s->layout_version == 2 &&
+    require(s->magic == 0x42484346 && s->layout_version == CodecShared::layout &&
                 s->layout_bytes == sizeof(CodecShared) &&
                 (s->codec == 5 || s->codec == 6) &&
                 (s->rate == 44100 || s->rate == 48000 || s->rate == 96000 ||
@@ -122,7 +125,8 @@ inline int codec_worker(HANDLE mapping, HANDLE request, HANDLE done, const fs::p
     auto budget = library.get<void (*)(void *, uint32_t, uint32_t)>((prefix + "gap_context").c_str());
     auto confidence = library.get<int (*)(void *)>((prefix + "drain_confidence").c_str());
     auto value = library.get<uint64_t (*)(void *, int)>((prefix + "value").c_str());
-    decoder = create(s->rate, s->channels, s->codec == 5 ? s->rate : s->depth);
+    const auto rate = s->rate, channels = s->channels, output = s->codec == 5 ? rate : s->depth;
+    decoder = create(rate, channels, output);
     require(decoder, "Isolated codec unavailable");
     s->result = 0;
     MemoryBarrier();
@@ -133,9 +137,19 @@ inline int codec_worker(HANDLE mapping, HANDLE request, HANDLE done, const fs::p
       auto fault=s->test_fault;s->test_fault=0;
       if(fault==1) ExitProcess(77);
       if(fault==2) Sleep(2000);
-      if (s->magic != 0x42484346 || s->layout_version != 2 || s->layout_bytes != sizeof(CodecShared) ||
-          s->operation != 1 || !s->size || s->size > s->packet.size())
+      if (s->magic != 0x42484346 || s->layout_version != CodecShared::layout ||
+          s->layout_bytes != sizeof(CodecShared) ||
+          (s->operation != CodecShared::feed && s->operation != CodecShared::restart_and_feed) ||
+          !s->size || s->size > s->packet.size())
         break;
+      if (s->operation == CodecShared::restart_and_feed) {
+        // Keep the process boundary and the loaded module. Recreate the
+        // complete decoder (including overlap, fragments and PLC history)
+        // before the first new packet, in the same bounded round trip.
+        destroy(decoder);
+        decoder = create(rate, channels, output);
+        require(decoder, "Isolated codec reset failed");
+      }
       budget(decoder, s->free_frames, s->remaining_frames);
       s->result = feed(decoder, s->packet.data(), s->size);
       s->clock_uncertain = confidence(decoder);
@@ -148,7 +162,8 @@ inline int codec_worker(HANDLE mapping, HANDLE request, HANDLE done, const fs::p
     destroy(decoder);
     decoder = nullptr;
   } catch (const std::exception &) {
-    s->result = -1;
+    s->frames = 0;
+    s->result = CodecShared::fatal;
     MemoryBarrier();
     SetEvent(done);
   }

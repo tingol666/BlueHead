@@ -4,11 +4,11 @@ Derived in part from google/bumble examples/run_a2dp_sink.py and speaker.py.
 Copyright 2021-2026 Google LLC. Apache License 2.0. Changes: BlueHead contributors.
 """
 import asyncio
+from collections import deque
 import contextlib
 from dataclasses import dataclass, field, replace
 import logging
 from pathlib import Path
-import queue
 import sys
 import threading
 import time
@@ -88,9 +88,11 @@ class MediaSession:
     """Decode off the HCI event loop; cap both compressed and PCM backlogs."""
     def __init__(self, key, mixer, emit, has_competitor=lambda: False):
         self.key, self.mixer, self.emit = key, mixer, emit
-        self.queue = queue.Queue(maxsize=32)
         self.closed = False
         self.state_lock = threading.RLock()
+        self.ready = threading.Condition(self.state_lock)
+        self.inbox = deque(maxlen=32)
+        self.pending_control = None
         self.generation = 0
         self.paused = False
         self.errors = self.drops = 0
@@ -111,25 +113,28 @@ class MediaSession:
 
     def configure(self, fmt, prepared=None):
         with self.state_lock:
+            if self.closed:
+                if prepared is not None:
+                    prepared.close()
+                return
             self.generation += 1
             self.paused = False
             self.format = fmt
             self.connection_details = format_metadata(fmt)
             self.guard.reset()
             self.mixer.set_enabled(self.key, self.allowed)
-            self._empty()
+            self.inbox.clear()
+            previous = self.pending_control
+            self.pending_control = (fmt, prepared)
             self.mixer.clear(self.key)
-            self.queue.put_nowait((fmt, prepared))
+            self.ready.notify()
+        self._dispose_pending(previous)
         self.emit("format", key=self.key, codec=fmt.codec, rate=fmt.rate, **format_metadata(fmt))
 
-    def _empty(self):
-        while True:
-            try:
-                item = self.queue.get_nowait()
-                if isinstance(item, tuple) and not isinstance(item[0], (int, str)) and item[1]:
-                    item[1].close()
-            except queue.Empty:
-                break
+    @staticmethod
+    def _dispose_pending(item):
+        if item is not None and item[0] != "resume" and item[1] is not None:
+            item[1].close()
 
     def push(self, data):
         with self.state_lock:
@@ -137,20 +142,28 @@ class MediaSession:
                 return
             self.packets += 1
             self.last_packet = time.monotonic()
-            try:
-                self.queue.put_nowait((self.generation, bytes(data)))
-            except queue.Full:
-                # Drop the stale backlog as one generation; reinitialize stateful codecs.
+            # Keep the prepared decoder, newest packets and already playable
+            # PCM. A bounded overrun is not a new codec configuration.
+            if len(self.inbox) == self.inbox.maxlen:
                 self.drops += 1
-                self.configure(self.format)
+                if self.format.codec == "aptx" and self.pending_control is None:
+                    # Raw aptX has no RTP sequence number to signal this gap.
+                    self.pending_control = ("resume", self.format)
+            self.inbox.append((self.generation, bytes(data)))
+            self.ready.notify()
 
     def run(self):
         decoder = None
         try:
-            while not self.closed:
-                item = self.queue.get()
-                if item is None:
-                    break
+            while True:
+                with self.ready:
+                    self.ready.wait_for(lambda: self.closed or self.pending_control is not None or self.inbox)
+                    if self.closed:
+                        break
+                    if self.pending_control is not None:
+                        item, self.pending_control = self.pending_control, None
+                    else:
+                        item = self.inbox.popleft()
                 if item[0] == "resume":
                     if decoder and getattr(decoder, "fmt", None) == item[1] and hasattr(decoder, "restart"):
                         decoder.restart()
@@ -240,7 +253,7 @@ class MediaSession:
             self.guard.reset()
             self.mixer.set_enabled(self.key, self.allowed)
             self.generation += 1
-            self._empty()
+            self.inbox.clear()
             self.mixer.clear(self.key)
 
     def resume(self):
@@ -252,18 +265,21 @@ class MediaSession:
             self.started_at = time.monotonic()
             self.guard.reset()
             self.mixer.set_enabled(self.key, self.allowed)
-            self._empty()
-            if self.format:
-                self.queue.put_nowait(("resume", self.format))
+            self.inbox.clear()
+            if self.format and self.pending_control is None:
+                self.pending_control = ("resume", self.format)
+                self.ready.notify()
 
     def close(self):
-        if self.closed:
-            return
         with self.state_lock:
+            if self.closed:
+                return
             self.closed = True
             self.generation += 1
-        self._empty()
-        self.queue.put_nowait(None)
+            self.inbox.clear()
+            previous, self.pending_control = self.pending_control, None
+            self.ready.notify()
+        self._dispose_pending(previous)
         self.worker.join(timeout=1)
         self.mixer.remove(self.key)
 

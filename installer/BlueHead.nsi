@@ -19,8 +19,10 @@
 Name "BlueHead 2"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\BlueHead-2"
-; Major migration deliberately does not reuse the 1.x InstallDir registry key.
-; This candidate supports only new/empty destinations, never overlay upgrades.
+InstallDirRegKey HKCU "Software\BlueHead2" "InstallDir"
+Var UpdateExisting
+Var InstallTarget
+Var ConfirmedPath
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
@@ -81,11 +83,34 @@ Function CheckEmptyInstallDir
  Pop $1
 FunctionEnd
 
-Function DirectoryLeave
+; The updater verifies both manifests before replacing a registered installation.
+Function CheckDestination
+ StrCpy $UpdateExisting 0
  Call CheckEmptyInstallDir
  ${If} $0 != 0
-  MessageBox MB_OK|MB_ICONINFORMATION "BlueHead 2 当前仅支持安装到新的空文件夹。所选位置已有文件、子文件夹或无法安全检查，请选择另一个空目录。安装程序不会删除旧版或清理您的文件。" /SD IDOK
+  ReadRegStr $1 HKCU "Software\BlueHead2" "InstallDir"
+  ReadRegStr $2 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "InstallLocation"
+  ${If} $1 == $INSTDIR
+  ${AndIf} $2 == $INSTDIR
+  ${AndIf} ${FileExists} "$INSTDIR\manifest.sha256"
+  ${AndIf} ${FileExists} "$INSTDIR\Uninstall.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\portable.flag"
+   StrCpy $UpdateExisting 1
+   Return
+  ${EndIf}
+  MessageBox MB_OK|MB_ICONINFORMATION "此目录已有其它文件，或无法识别为当前用户安装的 BlueHead 2。请选择原安装目录或空文件夹。绿色版请下载绿色版压缩包更新。" /SD IDOK
   Abort
+ ${EndIf}
+FunctionEnd
+
+Function DirectoryLeave
+ Call CheckDestination
+ ${If} $UpdateExisting == 1
+ ${AndIf} $ConfirmedPath != $INSTDIR
+  MessageBox MB_OKCANCEL|MB_ICONINFORMATION "将在原位置更新 BlueHead 2，保留配对、设置、蓝牙驱动和备份。请先在系统托盘退出 BlueHead。$\r$\n$\r$\n点击“确定”更新，或“取消”重新选择目录。" /SD IDCANCEL IDOK accepted
+  Abort
+  accepted:
+  StrCpy $ConfirmedPath "$INSTDIR"
  ${EndIf}
 FunctionEnd
 
@@ -101,24 +126,61 @@ Function .onInit
   MessageBox MB_OK|MB_ICONINFORMATION "BlueHead 需要 .NET Framework 4.8 或更高版本。Windows 10 22H2 / Windows 11 已自带；请先完成 Windows 更新。" /SD IDOK
   Abort
  ${EndIf}
- ${If} ${FileExists} "$INSTDIR\app\BlueHead.DriverHelper.exe"
-  retry_install:
-  nsExec::ExecToStack '"$INSTDIR\app\BlueHead.DriverHelper.exe" --desktop-running'
-  Pop $0
-  Pop $1
-  ${If} $0 == 10
-   MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "请先从系统托盘退出 BlueHead，再继续安装。" /SD IDCANCEL IDRETRY retry_install
-   Abort
-  ${EndIf}
- ${EndIf}
 FunctionEnd
 
 Section "BlueHead" Main
- ; Check again immediately before writing, including silent /D= installation.
- Call DirectoryLeave
- SetOutPath "$INSTDIR"
+ ; A non-empty /D= path is never interpreted as implicit upgrade consent.
+ Call CheckDestination
+ StrCpy $InstallTarget "$INSTDIR"
+ ${If} $UpdateExisting == 1
+  ${If} $ConfirmedPath != $INSTDIR
+   SetErrorLevel 11
+   Abort
+  ${EndIf}
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "${UPDATER}\BlueHead.Upgrade.exe"
+  File "${UPDATER}\BlueHead.Upgrade.exe.config"
+  StrCpy $InstallTarget "$PLUGINSDIR\payload"
+ ${EndIf}
+ SetOutPath "$InstallTarget"
+ ClearErrors
  File /r "${RELEASE_DIR}\*.*"
- WriteUninstaller "$INSTDIR\Uninstall.exe"
+ WriteUninstaller "$InstallTarget\Uninstall.exe"
+ ${If} ${Errors}
+  MessageBox MB_OK|MB_ICONSTOP "未能完整写入安装文件。请检查磁盘可用空间和目录权限。" /SD IDOK
+  SetErrorLevel 13
+  Abort
+ ${EndIf}
+ ${If} $UpdateExisting == 1
+  SetOutPath "$PLUGINSDIR"
+  retry_install:
+  nsExec::ExecToStack '"$PLUGINSDIR\BlueHead.Upgrade.exe" "$INSTDIR" "${MANIFEST_HASH}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 10
+   MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "请先在系统托盘右键 BlueHead，点击“退出”，再点“重试”。只关闭主窗口仍可能在后台运行。" /SD IDCANCEL IDRETRY retry_install
+   SetErrorLevel 10
+   Abort
+  ${ElseIf} $0 == 16
+   MessageBox MB_OK|MB_ICONINFORMATION "更新完成。旧文件仍被占用，已保留在 $INSTDIR.BlueHead-previous。确认新版可用后可自行清理。" /SD IDOK
+  ${ElseIf} $0 != 0
+   ${If} $0 == 15
+    MessageBox MB_OK|MB_ICONSTOP "Windows 暂时无法还原旧目录。请退出相关程序，将 $INSTDIR.BlueHead-previous 改回 $INSTDIR。原有配对和设置均保留。" /SD IDOK
+   ${ElseIf} $0 == 17
+    MessageBox MB_OK|MB_ICONINFORMATION "检测到上一次更新留下的 $INSTDIR.BlueHead-previous。请先检查并移走这个目录，再重试。" /SD IDOK
+   ${ElseIf} $0 == 13
+    MessageBox MB_OK|MB_ICONSTOP "新文件校验未通过或版本低于已安装版本。请重新下载最新安装包。旧版未更改。" /SD IDOK
+   ${ElseIf} $0 == 12
+   ${OrIf} $0 == 11
+    MessageBox MB_OK|MB_ICONINFORMATION "原安装目录中有额外、变更或无法读取的文件。旧版已保留。请关闭占用程序并移走个人文件，或选择新的空目录。" /SD IDOK
+   ${Else}
+    MessageBox MB_OK|MB_ICONSTOP "未能完成更新。请确认已退出 BlueHead，检查磁盘空间和目录写入权限后重试。" /SD IDOK
+   ${EndIf}
+   SetErrorLevel 1
+   Abort
+  ${EndIf}
+ ${EndIf}
  CreateDirectory "$SMPROGRAMS\BlueHead2"
  CreateShortcut "$SMPROGRAMS\BlueHead2\BlueHead 2.lnk" "$INSTDIR\BlueHead.exe"
  CreateShortcut "$SMPROGRAMS\BlueHead2\恢复系统蓝牙.lnk" "$INSTDIR\BlueHead.exe" "--recovery"
@@ -126,7 +188,6 @@ Section "BlueHead" Main
  WriteRegStr HKCU "Software\BlueHead2" "InstallDir" "$INSTDIR"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "DisplayName" "BlueHead 2"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "DisplayVersion" "${APP_VERSION}"
- WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "InstallLocation" "$INSTDIR"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "Publisher" "BlueHead contributors"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -136,7 +197,6 @@ Section "BlueHead" Main
 SectionEnd
 
 Function un.onInit
- SetRegView 64
  SetRegView 64
  ${If} ${FileExists} "$INSTDIR\app\BlueHead.DriverHelper.exe"
   retry_close:
@@ -191,16 +251,12 @@ Section "Uninstall"
  ; A different 2.x folder may now own these entries. Preserve its registration.
  ReadRegStr $0 HKCU "Software\BlueHead2" "InstallDir"
  ${If} $0 == $INSTDIR
- ; A different 2.x folder may now own these entries. Preserve its registration.
- ReadRegStr $0 HKCU "Software\BlueHead2" "InstallDir"
- ${If} $0 == $INSTDIR
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\BlueHead2"
   DeleteRegKey HKCU "Software\BlueHead2"
   Delete "$SMPROGRAMS\BlueHead2\BlueHead 2.lnk"
   Delete "$SMPROGRAMS\BlueHead2\恢复系统蓝牙.lnk"
   Delete "$SMPROGRAMS\BlueHead2\卸载 BlueHead 2.lnk"
   RMDir "$SMPROGRAMS\BlueHead2"
- ${EndIf}
  ${EndIf}
  ; Remove only files shipped by this build. User-created files are preserved.
  !include "${REMOVE_FILES}"

@@ -1,10 +1,8 @@
-using System.IO;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using BlueHead.Platform;
-using Microsoft.Win32;
 
 namespace BlueHead.Desktop;
 
@@ -27,7 +25,9 @@ public partial class MainWindow
     {
         settingsTimer.Tick += async (_, _) => await FlushSettings();
         NameEntry.TextChanged += SettingsEdited;
-        foreach (var toggle in new[] { CallsToggle, VoiceProtectionToggle, AutoReconnectToggle, LeAudioToggle, TrayToggle, AutoStartToggle })
+        foreach (var toggle in new[] { TrayToggle, AutoStartToggle })
+        { toggle.Checked += DesktopSettingChanged; toggle.Unchecked += DesktopSettingChanged; }
+        foreach (var toggle in new[] { CallsToggle, VoiceProtectionToggle, AutoReconnectToggle, LeAudioToggle })
         { toggle.Checked += SettingsEdited; toggle.Unchecked += SettingsEdited; }
         foreach (var picker in new[] { MediaBufferPicker, CallBufferPicker, MaximumPicker, ConnectionPolicyPicker }) picker.SelectionChanged += SettingsEdited;
     }
@@ -42,7 +42,6 @@ public partial class MainWindow
         if (applying || closing) return;
         if (ReferenceEquals(sender, LeAudioToggle)) SetPolicyControls(LeAudioToggle.IsChecked == true ? "prefer_le" : "classic");
         if (ReferenceEquals(sender, ConnectionPolicyPicker)) SetPolicyControls((ConnectionPolicyPicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "classic");
-        preferences.Tray = TrayToggle.IsChecked == true; preferences.AutoStart = AutoStartToggle.IsChecked == true;
         ReadSettings();
         QueueSettings();
     }
@@ -74,28 +73,11 @@ public partial class MainWindow
         if (pendingPreferenceReplies.Count > 128) pendingPreferenceReplies.Remove(pendingPreferenceReplies.Keys.Min());
         if (!await Send(new { command = "preferences", request_id = preferencesRequest, values }))
         { pendingPreferenceReplies.Remove(preferencesRequest); settingsDirty = true; SettingsHint.Text = "设置尚未保存，后台恢复后会再次保存。"; return false; }
-        try { SaveDesktopPreferences(); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-        { SettingsHint.Text = "连接偏好已发送；窗口／自启动设置保存失败：" + error.Message; return false; }
         if (offline) { preferencesAcknowledged = true; SettingsHint.Text = "已自动保存。编码和参数需在发送设备上断开 BlueHead 后重新连接。"; }
         else if (!preferencesAcknowledged) SettingsHint.Text = "正在自动保存…";
         UpdateMediaControls(); UpdateProtocolAvailability(); RefreshOpenHelp();
         UpdateCodecNotice();
         return true;
-    }
-    private void SaveDesktopPreferences()
-    {
-        preferences.Tray = TrayToggle.IsChecked == true; preferences.AutoStart = AutoStartToggle.IsChecked == true;
-        WriteDesktopPreferences();
-        if (offline || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BLUEHEAD_SOURCE_ROOT"))) return;
-        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        if (preferences.AutoStart) key.SetValue("BlueHead", $"{FrameworkCompat.QuoteArgument(FrameworkCompat.ProcessPath)} --tray"); else key.DeleteValue("BlueHead", false);
-    }
-    private void WriteDesktopPreferences()
-    {
-        if (offline) return;
-        Directory.CreateDirectory(dataDirectory);
-        File.WriteAllText(Path.Combine(dataDirectory, "desktop.json"), JsonSerializer.Serialize(preferences));
     }
     private void RefreshCodecChoices()
     {

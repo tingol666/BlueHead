@@ -48,12 +48,37 @@ public sealed class DeviceCard : INotifyPropertyChanged
     public string Media { get => media; set { media = value; Changed(nameof(MediaDescription)); } }
     public string Connection { get => connection; set { connection = value; Changed(nameof(MediaDescription)); } }
     public string CallDescription { get => call; set { call = value; Changed(); Changed(nameof(CallVisible)); } }
-    public bool CallVisible => answer || hangup || call.Contains("失败") || call.Contains("重连");
+    private string voiceNotice = "";
+    public string VoiceNotice { get => voiceNotice; set { if (voiceNotice == value) return; voiceNotice = value; Changed(); Changed(nameof(HasVoiceNotice)); Changed(nameof(CallVisible)); } }
+    public bool HasVoiceNotice => voiceNotice.Length != 0;
+    public bool CallVisible => answer || hangup || HasVoiceNotice;
     public double Volume { get => volume; set { if (Math.Abs(volume - value) < .01) return; volume = value; Changed(); } }
     public double UplinkVolume { get => uplink; set { if (Math.Abs(uplink - value) < .01) return; uplink = value; Changed(); } }
     public bool CanAnswer { get => answer; set { answer = value; Changed(); Changed(nameof(CallVisible)); } }
     public bool CanHangup { get => hangup; set { hangup = value; Changed(); Changed(nameof(CallVisible)); } }
     internal bool VoiceChannelOpen { get; set; }
+    internal void ApplyVoiceStatus(string phase, string description)
+    {
+        // Call control and microphone usage have independent lifetimes.
+        if (phase == "channel")
+        {
+            VoiceChannelOpen = true;
+            VoiceNotice = "";
+            return;
+        }
+        if (phase is "failed" or "unavailable")
+        {
+            VoiceNotice = description;
+            if (phase == "failed") return;
+            VoiceChannelOpen = false;
+        }
+        else if (phase is "ready" or "incoming" or "active" or "outgoing")
+            VoiceNotice = "";
+        else return;
+        CallDescription = description;
+        CanAnswer = phase == "incoming";
+        CanHangup = phase is "incoming" or "active" or "outgoing";
+    }
     public bool CanMix { get => mixing; set { mixing = value; Changed(); } }
     private bool remoteConnected;
     private string trackTitle = "", trackArtist = "", trackAlbum = "", playbackStatus = "unknown";
@@ -150,7 +175,7 @@ public sealed class DeviceCard : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     private void Changed([CallerMemberName] string? property = null) => PropertyChanged?.Invoke(this, new(property));
 }
-public record AudioChoice(int? Index, string Name, string? EndpointId = null) { public override string ToString() => Name; }
+public record AudioChoice(int? Index, string Name, string? EndpointId = null, bool Missing = false) { public override string ToString() => Name; }
 public record AdapterChoice(string Transport, string Name)
 {
     public int Vid { get; init; }

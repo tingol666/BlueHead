@@ -9,7 +9,7 @@ from dataclasses import replace
 import logging
 import threading
 
-from bumble import hci, hfp, rfcomm
+from bumble import hci, hfp, l2cap, rfcomm
 from bumble.core import PhysicalTransport
 
 from .audio import SwitchableStream, resolve_endpoint
@@ -17,11 +17,22 @@ from .audio_runtime import on_audio_thread
 from .metrics import TrafficMeter
 from .uplink import CallRouter
 from .voice import VoiceCodec, available_codecs
-from .hfp_compat import HandsFreeProtocol, handsfree_records, selected_codec, renegotiate_fallback
+from .hfp_compat import (
+    HandsFreeProtocol, handsfree_records, observe_remote_disconnect, selected_codec, renegotiate_fallback,
+)
 from .errors import Retirement
 
 log = logging.getLogger(__name__)
 MICROPHONE_OPEN_TIMEOUT = 5
+
+
+def _detach_cancelled_disconnect(endpoint):
+    # Bumble's response handlers unconditionally complete any stored future.
+    # After a timeout let a late acknowledgement finish the state transition
+    # without trying to complete an already cancelled waiter.
+    pending = getattr(endpoint, "disconnection_result", None)
+    if pending is not None and pending.cancelled():
+        endpoint.disconnection_result = None
 
 
 class CaptureRoute:
@@ -145,6 +156,7 @@ class CallManager:
         self.capture_route = None
         self.capture_tasks = {}
         self.cleanup_tasks = set()
+        self.retiring_channels = {}
         self.input_lock = asyncio.Lock()
         self.statistics = {}
         self.traffic = {}
@@ -296,7 +308,8 @@ class CallManager:
                 except Exception as exc:
                     if not self.closed and self.connections.get(key) is connection:
                         log.warning("HFP connect failed: peer=%s %s", key, exc)
-                        self.emit("call", key=key, state="蓝牙语音服务未连接，请在发送设备的蓝牙设置中断开这台电脑后重新连接")
+                        self.emit("call", key=key, phase="unavailable",
+                                  state="语音服务未连接。如需使用麦克风，请在发送设备的蓝牙设置中断开这台电脑，再重新连接。")
 
         task = self.spawn(connect_control())
 
@@ -388,6 +401,15 @@ class CallManager:
             if self.closed or self.connections.get(key) is not connection:
                 raise ConnectionError("蓝牙连接已更换")
             if key not in self.protocols:
+                # An explicit reconnect may arrive from the close notification
+                # before the previous outbound multiplexer has released L2CAP.
+                for owner, task in tuple(self.retiring_channels.values()):
+                    if owner is connection:
+                        # The old peer's disconnect future can itself be
+                        # cancelled on ACL loss. Do not cancel a new request.
+                        await asyncio.wait((task,))
+                if self.closed or self.connections.get(key) is not connection:
+                    raise ConnectionError("蓝牙连接已更换")
                 from .classic_startup import optional_ready
                 if not await optional_ready(connection):
                     raise ConnectionError("蓝牙配对尚未完成")
@@ -446,7 +468,12 @@ class CallManager:
         if key in self.protocols:
             self.spawn(self.disconnect_dlc(dlc))
             return
+        channel = dlc.multiplexer.l2cap_channel
+        # The upstream constructor registers an anonymous close sentinel on
+        # L2CAP. A peer can reuse that channel for many successive SLCs.
+        previous_listeners = set(channel.listeners("close"))
         protocol = HandsFreeProtocol(dlc, self.configuration)
+        slc_listeners = set(channel.listeners("close")) - previous_listeners
         async def before_codec(codec):
             return (not self.closed and self.connections.get(key) is connection and
                     (self.voice_protection is None or await self.voice_protection.prepare(connection, codec)))
@@ -459,25 +486,28 @@ class CallManager:
             return (not self.closed and self.connections.get(key) is connection and
                     self.protocols.get(key) is protocol and not protocol.stopped)
         ready = self.control_ready[key] = asyncio.Event()
+        cleaned = False
         async def run_protocol():
             try:
                 await asyncio.wait_for(protocol.initiate_slc(), 12)
                 ready.set()
                 if not current():
                     return
-                self.emit("call", key=key, state="蓝牙语音服务已就绪")
+                self.publish_indicators(key, protocol)
                 log.info("HFP service ready: %s", key)
                 await protocol.run()
             except Exception as error:
                 # Malformed AT parameters must not be echoed into logs/UI.
                 log.warning("HFP service stopped (%s)", type(error).__name__)
                 if not self.closed and self.protocols.get(key) is protocol:
-                    self.emit("call", key=key, state="蓝牙语音服务已停止，可重新连接")
+                    self.emit("call", key=key, phase="unavailable",
+                              state="语音服务已停止。请在发送设备的蓝牙设置中断开这台电脑，再重新连接。")
             finally:
                 ready.set()
                 # Bumble's run() can return after a protocol error. Never leave
                 # a dead session registered as a usable headset connection.
-                await self.disconnect_dlc(dlc)
+                if not cleaned:
+                    await self.disconnect_dlc(dlc)
         self.protocol_tasks[key] = self.spawn(run_protocol())
         def request(link_type):
             if current():
@@ -500,7 +530,8 @@ class CallManager:
             if self.voice_protection:
                 self.voice_protection.failed(connection)
             log.warning("SCO connection failed: peer=%s status=%s", key, status)
-            self.emit("call", key=key, state=f"语音连接失败 · HCI 0x{status:02X}")
+            self.emit("call", key=key, phase="failed", reason=f"HCI 0x{status:02X}",
+                      state="语音连接失败。请重新选择蓝牙作为通话或录音设备。")
             if status in (hci.HCI_UNSUPPORTED_FEATURE_OR_PARAMETER_VALUE_ERROR,
                           hci.HCI_INVALID_HCI_COMMAND_PARAMETERS_ERROR, hci.HCI_UNSUPPORTED_REMOTE_FEATURE_ERROR):
                 self.spawn(self.codec_fallback(key, protocol, selected_codec(protocol)))
@@ -519,13 +550,16 @@ class CallManager:
         protocol.on(protocol.EVENT_MICROPHONE_VOLUME, lambda value: current() and self.remote_volume(key, value, "microphone"))
         protocol.on("ag_indicator", lambda indicator: current() and self.indicator_changed(key, protocol, indicator))
         protocol.on("ring", lambda: current() and self.emit("call", key=key, state="来电", phase="incoming"))
-        cleaned = False
         def closed():
             nonlocal cleaned
             if cleaned:
                 return
             cleaned = True
             retirement = Retirement()
+            dlc.remove_listener("close", closed)
+            channel.remove_listener("close", closed)
+            for listener in slc_listeners:
+                channel.remove_listener("close", listener)
             connection.remove_listener("sco_request", request)
             connection.remove_listener("sco_connection", linked)
             connection.remove_listener("sco_connection_failure", failed)
@@ -539,15 +573,17 @@ class CallManager:
                 retirement.call(self.audio_closed, key)
                 if old_link is not None:
                     self.spawn(self.disconnect_voice(old_link))
-                self.emit("call", key=key, state="蓝牙语音服务已断开，可重连")
+                self.emit("call", key=key, phase="unavailable",
+                          state="语音服务已断开。如需使用麦克风，请在发送设备的蓝牙设置中重新连接这台电脑。")
             retirement.call(protocol.stop)
             client = self.clients.get(key)
             if client is not None and client.multiplexer is dlc.multiplexer:
                 self.clients.pop(key, None)
                 retirement.call(self.retire_rfcomm_client, client)
         protocol.on("protocol_error", lambda reason: self.spawn(self.disconnect_dlc(dlc)))
-        dlc.once("close", closed)
-        dlc.multiplexer.l2cap_channel.once("close", closed)
+        dlc.on("close", closed)
+        channel.on("close", closed)
+        observe_remote_disconnect(dlc)
         self.emit("call", key=key, state="正在建立蓝牙语音服务…")
         log.info("HFP RFCOMM connected: %s", key)
 
@@ -561,10 +597,11 @@ class CallManager:
             codecs = "/".join(codec.name for codec in result.offered_codecs)
             self.emit("call", key=key, state=f"正在回退语音编码 · {codecs}，等待设备重新协商")
         elif result.reconnect_required:
-            self.emit("call", key=key, state="语音协商超时，请重新连接设备的蓝牙语音服务")
+            self.emit("call", key=key, phase="failed",
+                      state="语音协商超时。请在发送设备的蓝牙设置中断开这台电脑，再重新连接。")
             await self.disconnect_dlc(protocol.dlc)
         elif result.status not in ("busy", "stale"):
-            self.emit("call", key=key, state="语音编码回退未完成，可重新连接设备后重试")
+            self.emit("call", key=key, phase="failed", state="语音连接未完成。请在发送设备上重新连接这台电脑。")
 
     def set_downlink_gain(self, key, gain):
         self.downlink_gains[key] = gain
@@ -583,8 +620,13 @@ class CallManager:
     def indicator_changed(self, key, protocol, indicator):
         if indicator.indicator not in (hfp.AgIndicator.CALL, hfp.AgIndicator.CALL_SETUP, hfp.AgIndicator.CALL_HELD):
             return
-        values = {item.indicator: item.current_status for item in protocol.ag_indicators}
-        if values.get(hfp.AgIndicator.CALL, 0):
+        self.publish_indicators(key, protocol)
+
+    def publish_indicators(self, key, protocol):
+        # A SCO connection may be just a recorder. Only HFP indicators carry
+        # phone call state, including an existing call when SLC first opens.
+        values = {item.indicator: item.current_status for item in getattr(protocol, "ag_indicators", ())}
+        if values.get(hfp.AgIndicator.CALL, 0) or values.get(hfp.AgIndicator.CALL_HELD, 0):
             state, phase = "通话中", "active"
         elif values.get(hfp.AgIndicator.CALL_SETUP, 0) == 1:
             state, phase = "来电", "incoming"
@@ -740,7 +782,7 @@ class CallManager:
 
         link.sink = packet_received
         link.once("disconnection", lambda reason: self.audio_closed(key, link))
-        self.emit("call", key=key, state=f"语音通道已连接 · {codec.name}，正在打开麦克风", phase="active")
+        self.emit("call", key=key, state=f"语音通道已连接 · {codec.name}，正在打开麦克风", phase="channel")
         priming = codec.encode(bytes(codec.pcm_frame_bytes))
         self.device.host.send_sco_sdu(link.handle, priming)
         stats["tx_packets"] += 1
@@ -761,7 +803,7 @@ class CallManager:
                     state = "已收到语音数据，等待有效音频"
                 else:
                     state = f"语音通道使用中 · {codec.name} · 麦克风{'工作中' if frames else '等待输入'}"
-                self.emit("call", key=key, state=state, phase="active", statistics=dict(stats))
+                self.emit("call", key=key, state=state, phase="channel", statistics=dict(stats))
                 await asyncio.sleep(5)
         self.spawn(check_audio())
 
@@ -775,30 +817,69 @@ class CallManager:
         task.add_done_callback(done)
 
     def retire_rfcomm_client(self, client):
+        channel = getattr(client, "l2cap_channel", None)
+        if channel is not None and id(channel) in self.retiring_channels:
+            return
+
         async def release():
-            channel = getattr(client, "l2cap_channel", None)
+            mux = getattr(client, "multiplexer", None)
             try:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(client.shutdown(), 2)
+                if getattr(channel, "state", None) not in (
+                    l2cap.ClassicChannel.State.CLOSED, l2cap.ClassicChannel.State.WAIT_DISCONNECT
+                ):
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(client.shutdown(), 2)
             finally:
+                _detach_cancelled_disconnect(mux)
+                _detach_cancelled_disconnect(channel)
                 # Upstream shutdown returns immediately when start failed
                 # before creating a multiplexer, even if it owns an L2CAP.
                 if channel is not None and getattr(client, "l2cap_channel", None) is channel:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(channel.disconnect(), 1)
+                    await self.finish_rfcomm_channel(channel)
+
+        def done(finished):
+            self.cleanup_tasks.discard(finished)
+            if channel is not None:
+                self.retiring_channels.pop(id(channel), None)
+
         task = asyncio.create_task(release())
+        if channel is not None:
+            self.retiring_channels[id(channel)] = (getattr(channel, "connection", None), task)
         self.cleanup_tasks.add(task)
-        task.add_done_callback(self.cleanup_tasks.discard)
+        task.add_done_callback(done)
+
+    @staticmethod
+    async def finish_rfcomm_channel(channel):
+        try:
+            pending = getattr(channel, "disconnection_result", None)
+            if pending is not None and not pending.done():
+                await asyncio.wait((pending,), timeout=1)
+            elif getattr(channel, "state", l2cap.ClassicChannel.State.OPEN) == l2cap.ClassicChannel.State.OPEN:
+                await asyncio.wait_for(channel.disconnect(), 1)
+        except Exception:
+            pass
+        finally:
+            _detach_cancelled_disconnect(channel)
 
     async def disconnect_dlc(self, dlc):
+        channel = dlc.multiplexer.l2cap_channel
+        if (id(channel) in self.retiring_channels or
+                getattr(dlc, "state", rfcomm.DLC.State.CONNECTED) != rfcomm.DLC.State.CONNECTED):
+            return
         try:
             await asyncio.wait_for(dlc.disconnect(), 2)
         except (Exception, asyncio.CancelledError) as error:
-            # A peer which stops replying must not keep receiver shutdown
-            # waiting forever for an RFCOMM UA. Close only its RFCOMM channel.
-            channel = dlc.multiplexer.l2cap_channel
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(channel.disconnect(), 1)
+            _detach_cancelled_disconnect(dlc)
+            # Never race the owning client's mux shutdown, or tear down a
+            # different DLC sharing an incoming channel after a UA timeout.
+            if id(channel) not in self.retiring_channels:
+                mux = dlc.multiplexer
+                if any(other is not dlc for other in getattr(mux, "dlcs", {}).values()):
+                    if mux.dlcs.get(dlc.dlci) is dlc:
+                        mux.on_dlc_disconnection(dlc)
+                        dlc.abort()
+                else:
+                    await self.finish_rfcomm_channel(channel)
             if isinstance(error, asyncio.CancelledError):
                 raise
 

@@ -70,8 +70,14 @@ public partial class MainWindow
         SetIntendedMode(desired);
         if (await Send(new { command = "configure", settings }))
         {
-            DriverResult.Text = "已改用" + BluetoothSetup.UsageName(desired) + "。回音频中心点击“开始接收”。";
-            SetUsageOutcome("已改用" + BluetoothSetup.UsageName(desired), "所需驱动已经就绪，无需再更换驱动。点击右上角“开始接收”即可使用。");
+            var next = desired == "native" ? "" : "回到音频中心，点右上角“开始接收”，再用手机或平板连接这台电脑。";
+            DriverResult.Foreground = UsageBrush("#078B4E");
+            DriverResult.Text = "已改用" + BluetoothSetup.UsageName(desired) + "。" + next;
+            // The effective mode and the next action are already on Home.
+            // Keep driver results and failures visible, not a duplicate guide.
+            usageOutcomeTitle = usageOutcomeDetail = null;
+            usageOutcomeFailed = false;
+            UpdateModeChoice();
         }
         else
         {

@@ -67,7 +67,7 @@ public partial class MainWindow
     private Task? driverRefreshTask;
     private string? driverInventoryError, preparedDriverInstance, pendingSetupMode, driverResultInstance;
     internal List<string> SelfTestExternalLinks { get; } = [];
-    private bool mediaModePending, voiceInUse, mediaProtected;
+    private bool mediaModePending, mediaProtected;
     private System.Windows.Forms.NotifyIcon? tray;
     internal MainWindow(bool offline = false)
     {
@@ -100,7 +100,8 @@ public partial class MainWindow
     private void LoadPreferences()
     {
         try { preferences = JsonSerializer.Deserialize<UiSettings>(File.ReadAllText(Path.Combine(dataDirectory, "desktop.json"))) ?? new(); }
-        catch (Exception error) when (error is IOException or JsonException) { }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        ReadAutoStart();
         TrayToggle.IsChecked = preferences.Tray; AutoStartToggle.IsChecked = preferences.AutoStart;
         WindowsMediaKeysToggle.IsChecked = preferences.WindowsMediaKeys;
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BLUEHEAD_SOURCE_ROOT")))
@@ -134,6 +135,7 @@ public partial class MainWindow
         HomePage.Visibility = page == "home" ? Visibility.Visible : Visibility.Collapsed;
         BroadcastPage.Visibility = page == "broadcast" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPage.Visibility = page == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        if (page == "settings") SettingsPage.ScrollToTop();
         AdaptersPage.Visibility = page == "adapters" ? Visibility.Visible : Visibility.Collapsed;
         if (page == "adapters") AdaptersScroll.ScrollToTop();
         HelpPage.Visibility = page == "help" ? Visibility.Visible : Visibility.Collapsed;
@@ -171,8 +173,9 @@ public partial class MainWindow
         ResetCodecPending();
         ResetSharedSession();
         MediaHealth.Reset();
+        FooterStatus.Text = "本机蓝牙 · 无需同一 Wi-Fi";
         VoiceProtectionNotice.Visibility = Visibility.Collapsed; VoiceProtectionText.Text = "";
-        voiceInUse = mediaProtected = systemAudioActive = systemFeedbackBlocked = refreshingAudio = false;
+        mediaProtected = systemAudioActive = systemFeedbackBlocked = refreshingAudio = false;
         sessionMediaOnly = mediaModePending = false; systemAudioRequest = null;
         pending.Clear(); queuedGains.Clear(); gainTimer.Stop(); audioHealthNotices.Clear();
         State.Devices.Clear(); devices.Clear(); mediaOwnerKey = ""; telemetry = null;
@@ -214,6 +217,22 @@ public partial class MainWindow
         settings.connection_policy = settings.le_audio_enabled ? ((ConnectionPolicyPicker.SelectedItem as ComboBoxItem)?.Tag?.ToString() is "le_only" ? "le_only" : "prefer_le") : "classic";
         return settings;
     }
+    private static AudioChoice? CurrentEndpoint(IList<AudioChoice> choices, string? identity, int? index, string fallback)
+    {
+        // The OS can reuse an index for an unrelated device. A remembered
+        // endpoint ID always wins, including when its route is temporarily
+        // falling back. Keep the genuine default selectable in that state.
+        for (int i = choices.Count - 1; i >= 0; --i)
+            if (choices[i].Missing) choices.RemoveAt(i);
+        if (choices.Count == 0) return null;
+        var selected = !string.IsNullOrEmpty(identity)
+            ? choices.FirstOrDefault(item => item.EndpointId == identity)
+            : choices.FirstOrDefault(item => item.Index == index);
+        if (selected != null) return selected;
+        var unavailable = new AudioChoice(index, fallback, identity, Missing: true);
+        choices.Add(unavailable);
+        return unavailable;
+    }
     private void ApplySettings()
     {
         applying = true;
@@ -230,14 +249,19 @@ public partial class MainWindow
         MicrophoneGain.Value = settings.microphone_gain * 100;
         SystemGain.Value = settings.system_gain * 100;
         SystemAudioToggle.IsChecked = settings.system_audio_enabled;
-        OutputPicker.SelectedItem = State.Outputs.FirstOrDefault(item => item.Index == settings.output_device) ?? State.Outputs.FirstOrDefault();
-        InputPicker.SelectedItem = State.Inputs.FirstOrDefault(item => item.Index == settings.input_device) ?? State.Inputs.FirstOrDefault();
-        SystemPicker.SelectedItem = State.SystemSources.FirstOrDefault(item => item.EndpointId == settings.system_endpoint_id) ?? State.SystemSources.FirstOrDefault();
+        OutputPicker.SelectedItem = CurrentEndpoint(State.Outputs, settings.output_endpoint_id, settings.output_device, "原播放设备已断开 · 临时跟随系统");
+        InputPicker.SelectedItem = CurrentEndpoint(State.Inputs, settings.input_endpoint_id, settings.input_device, "原麦克风已断开 · 临时跟随系统");
+        SystemPicker.SelectedItem = CurrentEndpoint(State.SystemSources, settings.system_endpoint_id, settings.system_device, "原电脑声音设备已断开 · 暂停采集");
+        foreach (var picker in new[] { OutputPicker, InputPicker })
+        {
+            var hint = EditorPart<TextBlock>(picker == OutputPicker ? PlaybackGain.EditorContent : MicrophoneGain.EditorContent, "DeviceFallback");
+            hint.Visibility = picker.SelectedItem is AudioChoice { Missing: true } ? Visibility.Visible : Visibility.Collapsed;
+        }
         applying = false;
         PolicyWindow?.Synchronize(settings);
         SetPickerStates();
         foreach (var card in State.Devices) card.CanMix = settings.mode != "native";
-        PairingHint.Text = settings.mode == "native" ? "在电脑的 Windows 蓝牙设置中添加并配对手机／平板；回音频中心选择已配对设备，点击“接收此设备的音频”，然后在手机／平板播放声音。" : dedicatedIdentityHint ?? $"点击右上角“开始接收”，然后在手机／平板的蓝牙列表连接“{settings.name}”。";
+        PairingHint.Text = settings.mode == "native" ? BluetoothSetup.SharedSteps : dedicatedIdentityHint ?? $"点击右上角“开始接收”，然后在手机／平板的蓝牙列表连接“{settings.name}”。";
     }
     private static void SelectTag(ComboBox picker, string tag) => picker.SelectedItem = picker.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag?.ToString() == tag);
     internal void ApplyEvent(JsonElement message)
@@ -274,18 +298,6 @@ public partial class MainWindow
                 if (item.GetProperty("max_output_channels").GetInt32() >= 2) { State.Outputs.Add(choice); State.SystemSources.Add(choice); }
                 if (item.GetProperty("max_input_channels").GetInt32() >= 1) State.Inputs.Add(choice);
             }
-            if (settings.output_device != null && !State.Outputs.Any(item => item.Index == settings.output_device))
-            {
-                if (running) State.Outputs.Add(new(settings.output_device, "原播放设备（未列出）"));
-                else settings.output_device = null;
-            }
-            if (settings.input_device != null && !State.Inputs.Any(item => item.Index == settings.input_device))
-            {
-                if (running) State.Inputs.Add(new(settings.input_device, "原麦克风（未列出）"));
-                else settings.input_device = null;
-            }
-            if (settings.system_endpoint_id != null && !State.SystemSources.Any(item => item.EndpointId == settings.system_endpoint_id))
-                State.SystemSources.Add(new(settings.system_device, "原电脑声音设备（未连接）", settings.system_endpoint_id));
             ApplySettings();
             UpdateSetupState(); inventoryRevision++;
         }
@@ -333,7 +345,13 @@ public partial class MainWindow
         else if (kind == "status")
         {
             StatusDetail.Text = message.Text("message");
-            if (StatusDetail.Text.StartsWith("已就绪")) { ClearControllerFailure(); StatusTitle.Text = "正在接收"; Notice.Visibility = Visibility.Collapsed; }
+            if (StatusDetail.Text.StartsWith("已就绪") && running && !stopping)
+            {
+                ClearControllerFailure();
+                if (settings.mode == "native") UpdateSharedControls();
+                else StatusTitle.Text = "正在接收";
+                Notice.Visibility = Visibility.Collapsed;
+            }
         }
         else if (kind == "audio_refreshing") { refreshingAudio = true; StartButton.IsEnabled = false; SetPickerStates(); FooterStatus.Text = "正在更新音频设备…"; }
         else if (kind == "audio_refreshed")
@@ -403,14 +421,18 @@ public partial class MainWindow
             if (!running) return;
             if (message.TryGetProperty("running", out var receiverRunning) && !receiverRunning.GetBoolean())
             { ClearSession(); SetRunning(false); return; }
-            telemetry = message.Clone();
             if (message.TryGetProperty("media_owner", out _)) mediaOwnerKey = message.Text("media_owner");
             var audio = message.GetProperty("audio");
+            telemetry = audio.Clone();
             DiagnosticsText.Text = audio.TryGetProperty("native_mixer", out var native)
-                ? $"音频引擎：{(native.GetBoolean() ? "原生 PCM 混音" : "兼容混音")}\n媒体缓冲：{audio.GetProperty("media_buffer_ms")} ms\n语音缓冲：{audio.GetProperty("call_buffer_ms")} ms\n缓冲不足：{audio.GetProperty("underruns")}\n回调竞争：{audio.GetProperty("callback_contentions")}"
-                : "后台已就绪，接收尚未启动。";
+                ? $"音频引擎：{(native.ValueKind == JsonValueKind.True ? "原生 PCM 混音" : "兼容混音")}" +
+                  DiagnosticCounter(audio, "media_buffer_ms", "媒体起始缓冲", " ms") +
+                  DiagnosticCounter(audio, "call_buffer_ms", "语音起始缓冲", " ms") +
+                  DiagnosticCounter(audio, "underruns", "播放缓冲不足", " 次") +
+                  DiagnosticCounter(audio, "rebuffer_events", "重新缓冲", " 次")
+                : settings.mode == "native" ? "共用蓝牙的音频由 Windows 播放。" : "等待音频引擎上报状态。";
             MediaHealth.SetContext(settings.mode + "/" + settings.media_mode);
-            systemFeedbackBlocked = systemAudioActive = voiceInUse = mediaProtected = false;
+            systemFeedbackBlocked = systemAudioActive = mediaProtected = false;
             if (message.TryGetProperty("devices", out var streams))
             {
                 var connected = new HashSet<string>();
@@ -428,11 +450,8 @@ public partial class MainWindow
                     ObserveMediaHealth(key, stream);
                     ApplyLiveAudio(card, stream);
                     if (stream.TryGetProperty("media", out var media)) mediaProtected |= media.Flag("protected");
-                    if (stream.TryGetProperty("call", out var voice))
-                    {
-                        card.VoiceChannelOpen = voice.Flag("active");
-                        voiceInUse |= card.VoiceChannelOpen;
-                    }
+                    card.VoiceChannelOpen = stream.TryGetProperty("call", out var voice) && voice.Flag("active");
+                    if (card.VoiceChannelOpen) card.VoiceNotice = "";
                     if (stream.TryGetProperty("call", out var call) && call.Flag("system_audio_active")) systemAudioActive = true;
                     if (stream.TryGetProperty("call", out var feedback)) systemFeedbackBlocked |= feedback.Flag("system_feedback_blocked");
                 }
@@ -469,15 +488,18 @@ public partial class MainWindow
                     if (card.Connection == "已断开") { State.Devices.Remove(card); devices.Remove(key); }
                     break;
                 case "call":
-                    card.CallDescription = message.Text("state");
-                    var phase = message.Text("phase");
-                    card.CanAnswer = phase == "incoming" || card.CallDescription == "来电";
-                    card.CanHangup = phase is "incoming" or "active" or "outgoing";
-                    card.LiveDetails = card.CallDescription + "\n" + VoiceCodecStatus;
+                    var description = message.Text("state");
+                    card.ApplyVoiceStatus(message.Text("phase"), description);
+                    card.LiveDetails = description + "\n" + VoiceCodecStatus;
                     break;
                 case "microphone":
                     card.VoiceChannelOpen = message.Flag("active");
-                    if (card.VoiceChannelOpen) card.LiveDetails = "语音通道已连接 · 麦克风已启用\n" + VoiceCodecStatus;
+                    if (card.VoiceChannelOpen)
+                    {
+                        card.VoiceNotice = "";
+                        card.LiveDetails = "语音通道已连接 · 麦克风已启用\n" + VoiceCodecStatus;
+                    }
+                    else if (!card.CanHangup) card.LiveDetails = "已连接 · 语音通道未使用\n" + VoiceCodecStatus;
                     break;
                 case "avrcp": card.ApplyRemoteMedia(message); break;
             }
@@ -524,21 +546,30 @@ public partial class MainWindow
         DedicatedNameFields.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
         SharedNameFields.Visibility = shared ? Visibility.Visible : Visibility.Collapsed;
         AdvancedAudio.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
-        VoiceSettingsRow.Visibility = VoiceProtectionRow.Visibility = AutoReconnectRow.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
+        VoiceSettingsRow.Visibility = VoiceProtectionRow.Visibility = MediaKeysRow.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
+        SettingsIntro.Text = shared
+            ? "修改自动保存。音量和播放设备在 Windows 声音设置中调整。"
+            : "修改自动保存。连接设置在下次开始接收时生效。音量和声音设备可在音频中心随时调整。";
+        AutoReconnectHelp.Text = (shared
+            ? "开启后，开始接收或意外断开时，BlueHead 会尝试连接已记住的设备。点击“停止接收此设备”可取消记住。"
+            : "开启后，意外断开时会尝试重新连接本次使用过的已配对设备。手动断开后不会主动连接。")
+            + "两种蓝牙使用方式共用此设置。默认关闭，关闭后仍允许设备自行连接。"
+            + (running ? "请先停止接收再修改。" : "");
         VoiceProtectionToggle.IsEnabled = !running && !stopping && !starting && !driverBusy;
         SharedCodecValue.Visibility = shared ? Visibility.Visible : Visibility.Collapsed;
         CodecPicker.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
         CodecSettingsButton.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
         PlaybackModePicker.Visibility = shared ? Visibility.Collapsed : Visibility.Visible;
         SharedPlaybackValue.Visibility = shared ? Visibility.Visible : Visibility.Collapsed;
-        ModeStatusButton.Content = "驱动设置";
+        ModeStatusButton.Visibility = running || guide.Ready ? Visibility.Visible : Visibility.Collapsed;
+        HomeNextStep.Visibility = !shared && (guide.Ready || running) ? Visibility.Visible : Visibility.Collapsed;
         ModeStatusButton.ToolTip = "查看蓝牙归谁管理、切换或恢复驱动";
         HomeModeState.Text = (running ? "使用中 · " : guide.Ready ? "已就绪 · " : "待准备 · ") + ModeName(settings.mode);
-        HomeModeSummary.Text = shared ? "只接收音乐／视频，保留 Windows 蓝牙设备。专用方式还支持电脑麦克风、媒体编码选择和多设备同时连接。" : "支持电脑麦克风、媒体编码选择、多设备同时连接和播放。";
-        HomeNextStep.Text = running ? shared ? "在下方选择已配对设备，点击“接收此设备的音频”，再在该设备播放音乐或视频。声音大小与播放耳机在 Windows 中调整。" : $"在手机／平板的蓝牙列表连接“{settings.name}”，然后播放声音；需要麦克风时，在对方应用中选择蓝牙音频。" : shared ? "① 电脑上打开 Windows 蓝牙设置，添加并配对手机／平板（已配对可跳过）。\n② 在下方选择设备，点击“接收此设备的音频”（会自动开始接收）。③ 在该设备播放音乐或视频。" : guide.Ready ? $"① 点击右上角“开始接收”。② 在手机／平板的蓝牙列表连接“{settings.name}”，然后播放声音。" : "先点击下方“打开蓝牙驱动设置”完成准备，再回音频中心点击右上角“开始接收”。";
+        HomeModeSummary.Text = shared ? "收听音乐和视频，保留 Windows 蓝牙。使用电脑麦克风、选择编码或连接多台设备，请切换到进阶模式。" : "支持电脑麦克风、媒体编码选择、多设备同时连接和播放。";
+        HomeNextStep.Text = running ? shared ? "在下方选择设备，点击“接收此设备的音频”。已选过的设备可点“连接音频”。声音大小与播放耳机在 Windows 中调整。" : $"在手机／平板的蓝牙列表连接“{settings.name}”，然后播放声音；需要麦克风时，在对方应用中选择蓝牙音频。" : shared ? SharedFirstUse : guide.Ready ? $"① 点击右上角“开始接收”。② 在手机／平板的蓝牙列表连接“{settings.name}”，然后播放声音。" : "请按下方提示完成蓝牙设置。";
         PairingHint.Text = shared ? "在手机／平板播放音乐或视频；若没有声音，在该设备的音频输出菜单中选电脑。" : dedicatedIdentityHint ?? $"在手机／平板的蓝牙列表连接“{settings.name}”，然后播放音乐或视频。";
         foreach (var card in State.Devices) card.CanMix = !shared;
-        HelpSteps.Text = shared ? "基础模式 · Windows 共用蓝牙\n\n1. 在电脑上点击“打开 Windows 蓝牙”，打开蓝牙，点击“添加设备”→“蓝牙”，选择手机／平板。按电脑与手机／平板的提示确认配对。已配对的设备可跳过此步。\n\n2. 回到 BlueHead 的“音频中心”，在“选择 Windows 已连接的设备”中选中手机／平板，再点击“接收此设备的音频”。此按钮会开始接收并打开所选设备的媒体连接。\n\n3. 在手机／平板播放音乐或视频。若没有声音，在手机／平板的音频输出菜单选择电脑的蓝牙名称。播放到哪个耳机、声音大小在 Windows 中调整。\n\n需要把电脑麦克风发给设备？在音频中心改选进阶模式，按蓝牙驱动设置页提示完成驱动切换。" : $"进阶模式 · 专用蓝牙\n\n1. 在“蓝牙驱动设置”选择电脑的蓝牙设备与进阶模式。若提示由 Windows 管理，先读清影响，在页面底部右侧点击“备份并启用专用蓝牙”，允许 Windows 的管理员授权。\n\n2. 返回“音频中心”，点击右上角“开始接收”。在手机／平板的蓝牙设置中查找“{settings.name}”，点击它并确认配对。\n\n3. 在手机／平板播放音乐或视频。需要电脑麦克风时，打开该设备蓝牙连接的“通话音频”选项，并在通话、录音或录像应用中选择蓝牙音频。";
+        HelpSteps.Text = shared ? "基础模式 · Windows 共用蓝牙\n\n1. 在下方设备列表右上角点击“Windows 蓝牙设置”，打开蓝牙，点击“添加设备”→“蓝牙”，选择手机／平板。按电脑与手机／平板的提示确认配对。已配对的设备可跳过此步。\n\n2. 回到 BlueHead 的“音频中心”，在下方选中手机或平板，再点击“接收此设备的音频”。如果已记住此设备，点“连接音频”。找不到设备时，勾选“显示未连接设备”，再点“重新检测”。\n\n3. 在手机／平板播放音乐或视频。若没有声音，在手机／平板的音频输出菜单选择电脑的蓝牙名称。播放到哪个耳机、声音大小在 Windows 中调整。\n\n需要把电脑麦克风发给设备？在音频中心改选进阶模式，按蓝牙驱动设置页提示完成驱动切换。" : $"进阶模式 · 专用蓝牙\n\n1. 在“蓝牙驱动设置”选择电脑的蓝牙设备与进阶模式。若提示由 Windows 管理，先读清影响，在页面底部右侧点击“备份并启用专用蓝牙”，允许 Windows 的管理员授权。\n\n2. 返回“音频中心”，点击右上角“开始接收”。在手机／平板的蓝牙设置中查找“{settings.name}”，点击它并确认配对。\n\n3. 在手机／平板播放音乐或视频。需要电脑麦克风时，打开该设备蓝牙连接的“通话音频”选项，并在通话、录音或录像应用中选择蓝牙音频。";
         UpdateModeChoice();
 
     }
@@ -556,7 +587,6 @@ public partial class MainWindow
         StartButton.IsEnabled = !driverBusy && !driverChecking && !closing && (running || !refreshingAudio && guide.Stage != BluetoothSetupStage.Checking);
         SetupTitle.Text = guide.Title;
         SetupDescription.Text = driverInventoryError ?? guide.Detail;
-        SetupAction.Content = "打开蓝牙驱动设置";
         SetupBenefits.Visibility = Visibility.Collapsed;
         SetupCaption.Text = "";
         FinishBluetoothButton.Content = "返回音频中心";
@@ -601,7 +631,7 @@ public partial class MainWindow
     private async void SetupBluetoothClick(object sender, RoutedEventArgs e)
     {
         if (driverBusy || closing || stopping) return;
-        if (ReferenceEquals(sender, SetupAction) || ReferenceEquals(sender, StartButton))
+        if (ReferenceEquals(sender, StartButton))
         {
             if (ReceptionGuide.Stage == BluetoothSetupStage.SystemBluetoothRequired) { OpenSettings("ms-settings:bluetooth"); return; }
             if (ReceptionGuide.Stage == BluetoothSetupStage.CheckFailed) { await RefreshDrivers(); await Send(new { command = "inventory" }); return; }
@@ -693,9 +723,14 @@ public partial class MainWindow
             card.Media = $"{media.Text("protocol", "A2DP")} / {CodecName(media.Text("codec"))} · {media.Number("rate") / 1000:0.###} kHz · {Bitrate(media.Number("bitrate"))}";
             if (media.Flag("protected")) card.PlaybackNotice = "链路不稳，已暂时隔离碎音。" + ClassicContinuityAction;
             else if (MediaHealth.IsWarning(card.Key)) card.PlaybackNotice = "媒体传输持续不稳。" + (media.Text("protocol") == "LE Audio" ? LeContinuityAction : ClassicContinuityAction);
+            else if (MediaHealth.PlaybackWarning(card.Key)) card.PlaybackNotice = PlaybackContinuityAction;
             if (media.Text("protocol") == "LE Audio")
                 card.LiveDetails = $"{(media.Flag("playing") ? "媒体播放中" : "媒体未播放")} · LC3 同步音频" + DetailMetric(media, "packets_per_second", "", " 包/s") + DetailMetric(media, "buffer_ms", "实际缓冲 ", " ms") + DetailMetric(media, "concealed_blocks", "补偿 ", " 帧", "0") + DetailMetric(media, "presentation_ms", "协商播放时延 ", " ms") + "\n" + VoiceCodecStatus;
-            else card.LiveDetails = $"{(card.CanAnswer ? card.CallDescription : media.Flag("playing") ? "媒体播放中" : "媒体未播放")}" + DetailMetric(media, "packets_per_second", "", " 包/s") + DetailMetric(media, "buffer_ms", "实际缓冲 ", " ms") + DetailMetric(media, "recoveries", "已重同步 ", " 次", "0") + DetailMetric(media, "lost_packets", "RTP 丢包 ", "", "0") + "\n" + VoiceCodecStatus;
+            else card.LiveDetails = $"{(card.CanAnswer ? card.CallDescription : media.Flag("playing") ? "媒体播放中" : "媒体未播放")}" +
+                DetailMetric(media, "packets_per_second", "", " 包/s") + DetailMetric(media, "buffer_ms", "实际缓冲 ", " ms") +
+                DetailMetric(media, "lost_packets", "RTP 丢包 ", "", "0") + DetailMetric(media, "recoveries", "解码恢复 ", " 次", "0") +
+                DetailMetric(media, "timeline_resets", "重同步 ", " 次", "0") + DetailMetric(media, "underruns", "缓冲不足 ", " 次", "0") +
+                DetailMetric(media, "rebuffer_events", "重新缓冲 ", " 次", "0") + "\n" + VoiceCodecStatus;
             card.LiveDetails += AudioFormatDetails(media);
         }
         else if (!card.CanAnswer && !card.CanHangup) { card.Media = "媒体编码尚未协商"; card.LiveDetails = "已连接 · 媒体未播放\n" + VoiceCodecStatus; }
@@ -710,7 +745,7 @@ public partial class MainWindow
         StartButton.Content = value ? "停止接收" : "开始接收"; StartButton.IsEnabled = !driverBusy;
         foreach (Control control in new Control[] { NameEntry, CallsToggle, AutoReconnectToggle, ModePicker, AdapterPicker, MediaBufferPicker, CallBufferPicker, MaximumPicker, LeAudioToggle, ConnectionPolicyPicker }) control.IsEnabled = !value && !driverBusy;
         if (!value) { pending.Clear(); StatusTitle.Text = "接收已停止"; StatusDetail.Text = "点击开始接收，即可再次连接移动设备。"; }
-        SettingsHint.Text = value ? "音量与声音设备可实时调整；其它连接设置先停止接收再修改，修改自动保存。" : "修改自动保存。";
+        SettingsHint.Text = value ? "修改连接设置前请先停止接收。修改自动保存。" : "修改自动保存。";
         SetPickerStates(); UpdateSetupState(); UpdateProtocolAvailability();
         DriverStopButton.IsEnabled = !stopping;
         if (stopping || starting) StartButton.IsEnabled = false;
@@ -728,14 +763,14 @@ public partial class MainWindow
         SystemGain.IsEnabled &= !running || !sessionMediaOnly;
         SystemGain.CanAdjust = settings.system_audio_enabled;
         SystemAudioToggle.IsEnabled = settings.mode != "native" && (!running || !sessionMediaOnly) && settings.calls && !driverBusy && systemAudioRequest == null;
-        foreach (Control control in new Control[] { NameEntry, CallsToggle, AutoReconnectToggle, MediaBufferPicker, CallBufferPicker, MaximumPicker, LeAudioToggle, ConnectionPolicyPicker })
+        AutoReconnectToggle.IsEnabled = !running && !driverBusy;
+        foreach (Control control in new Control[] { NameEntry, CallsToggle, MediaBufferPicker, CallBufferPicker, MaximumPicker, LeAudioToggle, ConnectionPolicyPicker })
             control.IsEnabled = !running && !driverBusy && settings.mode != "native";
         VoiceCodecHint.Text = settings.mode == "native" ? VoiceCodecStatus : VoiceCodecStatus + "；用于通话及支持蓝牙麦克风的录音、录像应用";
-        if (!running) SettingsHint.Text = settings.mode == "native" ? "共用蓝牙模式：设备名称、媒体编码、播放设备和音量由 Windows 管理，不提供蓝牙语音与麦克风。" : "";
         AdapterPicker.IsEnabled = settings.mode != "native" && !running && !driverBusy;
         UpdateDriverActions(); UpdateMixState(); UpdateMediaControls(); UpdateSetupState(); UpdateProtocolAvailability();
     }
-    private bool VoiceBusy => voiceInUse || State.Devices.Any(card => card.CanAnswer || card.CanHangup || card.VoiceChannelOpen);
+    private bool VoiceBusy => State.Devices.Any(card => card.CanAnswer || card.CanHangup || card.VoiceChannelOpen);
     private void UpdateMediaControls()
     {
         if (CodecPicker == null || PlaybackModePicker == null) return;
@@ -761,11 +796,14 @@ public partial class MainWindow
         }) + " 首选与允许列表分开；右侧设置中可分别调节各编码参数。修改自动保存，在发送设备的蓝牙设置中断开 BlueHead 再重新连接后生效。语音编码自动协商。";
         var sustained = MediaHealth.WarningKeys.Any();
         var protectedPlayback = mediaProtected && State.Devices.Any(card => card.PlaybackNotice.StartsWith("链路不稳"));
-        MultipointNotice.Visibility = dedicated && running && (protectedPlayback || sustained) ? Visibility.Visible : Visibility.Collapsed;
+        var buffering = !protectedPlayback && !sustained && MediaHealth.HasPlaybackWarning;
+        MultipointNotice.Visibility = dedicated && running && (protectedPlayback || sustained || buffering) ? Visibility.Visible : Visibility.Collapsed;
         MultipointText.Text = protectedPlayback ? "检测到持续丢包，已隔离不稳定一路的碎音。" + ClassicContinuityAction
-            : sustained ? "媒体传输持续不稳。" + (MediaHealth.HasLeWarning ? LeContinuityAction : ClassicContinuityAction) : "";
+            : sustained ? "媒体传输持续不稳。" + (MediaHealth.HasLeWarning ? LeContinuityAction : ClassicContinuityAction)
+            : buffering ? PlaybackContinuityAction : "";
         LowerBitrateButton.Visibility = Visibility.Visible;
-        LowerBitrateButton.Content = "编码设置…";
+        LowerBitrateButton.Content = buffering ? "缓冲设置…" : "编码设置…";
+        LowerBitrateButton.Tag = buffering;
         LowerBitrateButton.IsEnabled = !driverBusy;
         UpdateCodecNotice();
     }
@@ -790,7 +828,8 @@ public partial class MainWindow
     }
     private void LowerBitrateClick(object sender, RoutedEventArgs e)
     {
-        OpenCodecPolicy();
+        if (LowerBitrateButton.Tag is true) ShowAdvancedAudio();
+        else OpenCodecPolicy();
     }
     internal async Task ApplyCodecProfile(string? force = null)
     {
@@ -802,6 +841,7 @@ public partial class MainWindow
     {
         if (DedicatedAudioFooter == null) return;
         bool wrap = SystemAudioToggle.IsChecked == true && DedicatedAudioFooter.ActualWidth < 720;
+        MasterCaption.Visibility = DedicatedAudioFooter.ActualWidth < 600 ? Visibility.Collapsed : Visibility.Visible;
         Grid.SetColumnSpan(MasterControls, wrap ? 2 : 1);
         Grid.SetRow(SystemAudioOptionPanel, wrap ? 1 : 0); Grid.SetColumn(SystemAudioOptionPanel, wrap ? 1 : 2);
         Grid.SetColumnSpan(SystemAudioOptionPanel, wrap ? 2 : 1);
@@ -853,8 +893,14 @@ public partial class MainWindow
     }
     private async Task SelectAudio(string direction, AudioChoice? choice)
     {
-        if (applying || choice is null) return;
-        if (direction == "system" ? choice.EndpointId == settings.system_endpoint_id : choice.Index == (direction == "output" ? settings.output_device : settings.input_device)) return;
+        if (applying || choice is null || choice.Missing || pending.ContainsKey(direction)) return;
+        var (identity, index) = direction switch
+        {
+            "system" => (settings.system_endpoint_id, settings.system_device),
+            "output" => (settings.output_endpoint_id, settings.output_device),
+            _ => (settings.input_endpoint_id, settings.input_device)
+        };
+        if (!string.IsNullOrEmpty(identity) ? identity == choice.EndpointId : index == choice.Index) return;
         var id = ++requestId; pending[direction] = id; SetPickerStates();
         if (!await Send(new { command = "audio_device", direction, device = choice.Index, endpoint_id = choice.EndpointId, request_id = id }))
         { pending.Remove(direction); ApplySettings(); }
@@ -884,7 +930,7 @@ public partial class MainWindow
     {
         if (running) { ShowNotice("请先停止接收，再保存连接设置。"); return false; }
         if (!await Send(new { command = "configure", settings = ReadSettings() })) return false;
-        settingsDirty = false; settingsTimer.Stop(); SaveDesktopPreferences();
+        settingsDirty = false; settingsTimer.Stop();
         return true;
     }
     private async void ModeChanged(object sender, SelectionChangedEventArgs e)
@@ -1009,7 +1055,16 @@ public partial class MainWindow
         OriginalBootstrapButton.Appearance = SelectedControllerGuide != null && RequestedMode != "native" ? Wpf.Ui.Controls.ControlAppearance.Primary : Wpf.Ui.Controls.ControlAppearance.Secondary;
         DriverRestoreButton.Appearance = RequestedMode == "native" && dedicated ? Wpf.Ui.Controls.ControlAppearance.Primary : Wpf.Ui.Controls.ControlAppearance.Secondary;
         DriverStopButton.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        DriverActionHint.Text = driverBusy ? "正在处理，请等待。不要拔出蓝牙设备或关闭电脑。" : running || stopping || starting ? "请先停止接收，再修改模式或驱动。停止不会取消配对。" : device?.RebootRequired == true ? "Windows 仍标记需要重启。可先点击“修复蓝牙”尝试设备恢复，完成后再重新检测；仍无法恢复时再重启电脑。" : dedicated ? device?.HasBackup == true ? "“修复专用蓝牙”用于蓝牙无法启动；“恢复 Windows 蓝牙”用于重新使用系统蓝牙。点击后才会请求管理员授权。" : "没有可用原厂驱动备份。需要恢复时，请安装电脑或蓝牙设备厂商提供的驱动；可使用下方独立恢复工具。" : RequestedMode != "native" && known ? "点击“备份并启用专用蓝牙”才会更换驱动，并请求管理员授权。只改上方选项不会切换。" : "基础模式无需修改驱动。在本页底部右侧点击“打开 Windows 蓝牙”配对设备，然后回音频中心点击右上角“开始接收”。";
+        DriverActionHint.Text = driverBusy ? "正在处理，请等待。不要拔出蓝牙设备或关闭电脑。"
+            : running || stopping || starting ? "请先停止接收，再修改模式或驱动。停止不会取消配对。"
+            : dedicated && device?.HasBackup != true ? BluetoothSetup.NoDriverBackup
+            : SelectedControllerGuide is { CanOriginal: false } ? "可点击右上角“重新检测”，或恢复 Windows 蓝牙。"
+            : device?.RebootRequired == true ? $"先点击“{(dedicated ? "修复专用蓝牙" : "修复 Windows 蓝牙")}”，完成后再点“重新检测”。仍无法恢复时再重启电脑。"
+            : dedicated && !HasPendingMode ? "蓝牙无法启动时点“修复专用蓝牙”。要重新使用系统蓝牙，请点“恢复 Windows 蓝牙”。"
+            : dedicated ? "点击“恢复 Windows 蓝牙”后，才能用此设备连接 Windows 蓝牙外设。"
+            : RequestedMode != "native" && known ? "点击“备份并启用专用蓝牙”才会更换驱动，并请求管理员授权。只改上方选项不会切换。"
+            : !systemRadioReady ? "请先在 Windows 设置中打开蓝牙，再点击本页右上角“重新检测”。"
+            : BluetoothSetup.SharedSteps;
         UpdateControllerActions(); UpdateModeChoice();
     }
     private void DriverSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1127,13 +1182,20 @@ public partial class MainWindow
     {
         var dialog = new Microsoft.Win32.SaveFileDialog { FileName = "BlueHead-diagnostics.json", Filter = "诊断报告|*.json" };
         if (dialog.ShowDialog(this) != true) return;
-        var report = CreateDiagnosticsReport();
-        File.WriteAllText(dialog.FileName, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
-        FooterStatus.Text = "诊断报告已导出";
+        try
+        {
+            var report = CreateDiagnosticsReport();
+            File.WriteAllText(dialog.FileName, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
+            FooterStatus.Text = "诊断报告已导出";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { ShowNotice("无法保存诊断报告。请关闭正在使用该文件的程序，或换一个保存位置。"); }
     }
     internal object CreateDiagnosticsReport() =>
         new { version = AppVersion.Number, time_utc = DateTime.UtcNow, os = Environment.OSVersion.VersionString, engine_ready = engine.Ready,
-            connected_devices = State.Devices.Count, telemetry = telemetry?.GetProperty("audio"), scope = "Anonymous counters only; no audio, keys, raw logs, device names or addresses" };
+            connected_devices = State.Devices.Count, telemetry = telemetry is { } data ? DiagnosticCounters.Export(data) : null, scope = "Anonymous counters only; no audio, keys, raw logs, device names or addresses" };
+    private static string DiagnosticCounter(JsonElement source, string field, string label, string unit) =>
+        source.TryGetProperty(field, out var item) && item.ValueKind == JsonValueKind.Number ? $"\n{label}：{item}{unit}" : "";
     private void ProjectNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
     {
         try { Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true }); }

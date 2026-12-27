@@ -60,6 +60,7 @@ class EndpointActor {
   std::atomic<uint64_t> bridge_frames{0}, system_frames{0}, bridge_errors{0};
   std::atomic<uint64_t> diagnostic_errors{0};
   std::mutex bridge_mutex;
+  unsigned blocked_inputs = 0; // bridge_mutex, bit 0 microphone, bit 1 PC
   BhDeviceContext *context = nullptr;
   BhAudioDevice *output = nullptr, *capture = nullptr;
   uint32_t capture_rate =
@@ -96,6 +97,9 @@ public:
                     uint64_t expected_latest = UINT64_MAX, bool automatic = false,
                     int simulated_error = 0, bool force = false, uint32_t simulated_rate = 48000) {
     std::lock_guard<std::mutex> lock(audio_mutex);
+    // A late endpoint close from an old call must not supersede the new
+    // owner's queued open, including automatic retries and offline replay.
+    if (generation && generation != voice_epoch) return 0;
     if (expected_latest != UINT64_MAX && expected_latest != latest_job[direction_id(direction)])
       return 0;
     uint64_t id = ++next_job;
@@ -346,6 +350,7 @@ private:
               result=api.bh_up_source_try_commit(plan.get());
               if(result==BH_FORMAT_COMMITTED) {
                 old=capture;capture=incoming.release();capture_rate=rate;
+                if (capture && (blocked_inputs & 1)) api.bh_device_capture_block(capture, 1);
                 microphone_active=job.start;microphone_fault=false;
               }
             }
@@ -463,6 +468,7 @@ private:
         old_converter = loop_converter;
         loop_capture = candidate;
         loop_converter = converter;
+        if (candidate && (blocked_inputs & 2)) api.bh_loop_capture_block(candidate, 1);
         system_isolated = true;
         system_blocked = false;
         system_active=job.start;
@@ -820,6 +826,19 @@ private:
   }
 
 public:
+  // Control path only. Synchronize the endpoint FIFOs, converter and PCM
+  // admission at a single boundary without locking a renderer or USB thread.
+  void input_boundary(unsigned mask, float mic, float pc, float peer, bool muted) {
+    std::lock_guard<std::mutex> lock(bridge_mutex);
+    unsigned changed = blocked_inputs ^ mask;
+    if ((changed & 1) && capture) api.bh_device_capture_block(capture, mask & 1);
+    if (changed & 2) {
+      if (loop_capture) api.bh_loop_capture_block(loop_capture, mask & 2);
+      if (loop_converter) api.bh_capture_reset(loop_converter);
+    }
+    api.bh_up_gain(uplink, mic, pc, peer, muted);
+    blocked_inputs = mask;
+  }
   void clear_uplink() {
     std::lock_guard<std::mutex> lock(bridge_mutex);
     api.bh_up_clear(uplink, -1);

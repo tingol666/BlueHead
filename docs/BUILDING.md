@@ -4,7 +4,7 @@
 
 ## 工具链
 
-- Python 3.13，`global.json` 固定的 .NET SDK，MSYS2 UCRT64 GCC/G++、bash、make、diffutils。
+- Python 3.13 x64（建议使用最新维护版本），`global.json` 固定的 .NET SDK，MSYS2 UCRT64 GCC/G++、bash、make、diffutils。
 - 桌面编译使用 Windows 10 或 11 SDK 的 WinRT 引用元数据（建议 10.0.19041 或更新版本）。媒体键运行时使用 Windows 自带的系统媒体控件。
 - NSIS 3 用于生成安装器。
 - 首次恢复 Python、NuGet 依赖需要联网；固定上游源码、摘要和许可材料在 `vendor/`。
@@ -56,7 +56,9 @@ dotnet publish desktop/BlueHead.DriverHelper/BlueHead.DriverHelper.csproj -c Rel
 
 生成 Setup EXE、Portable ZIP、Source ZIP、验证说明及 `SHA256SUMS.txt`。绿色版加 `portable.flag`，数据保存在自身 `data/`；安装版使用 `%LocalAppData%\BlueHead\data`。源码 ZIP 与 Git 当前树采用相同公开清单，`tools/audit_sources.py` 检查边界。私钥、驱动备份、配对、工具链、本地测试和缓存不发布。
 
-安装器要求新的空目录，目前不支持覆盖安装。升级先从托盘退出、备份数据，再卸载旧安装并选空目录；绿色版解压到新目录后，只迁移自己的数据，勿混用程序文件。旧安装器卸载可能需要恢复驱动，请先完成旧版卸载。卸载按确切文件清单移除程序，不按未知历史 manifest 递归清理其它文件。
+首次安装选空目录。交互式更新支持当前用户登记的 BlueHead 2 安装。先从系统托盘退出，再选原安装目录并确认。静默安装不允许覆盖非空目录。绿色版解压到新目录后只迁移 `data/`。
+
+`finalize_release.py` 用锁定依赖构建 `installer/BlueHead.Upgrade`，将更新助手和新清单摘要嵌入安装器。更新助手检查目标登记、旧版及新版文件树、摘要和版本，拒绝额外文件、目录链接和降级。新文件先在目标同卷准备并核验，再切换目录。若切换失败会尝试还原旧目录。升级无需卸载或切换蓝牙驱动。卸载仍按确切文件清单处理。
 
 ## 修改原则
 

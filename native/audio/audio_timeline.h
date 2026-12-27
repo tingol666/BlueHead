@@ -62,6 +62,18 @@ static inline void bht_cadence(BhMediaCadence *h, const BhAudioArrival *last,
 static inline uint64_t bht_scale(uint64_t frames, uint32_t from, uint32_t to) {
   return frames / from * to + frames % from * to / from;
 }
+/* Retired PCM is lifetime data. Keep it in a common exact timebase for both
+ * the 44.1 and 48 kHz families (56,448,000 Hz, including 384 and 352.8 kHz).
+ * Rounding a lifetime counter every time the device changes loses events.
+ * Only the exceptional path which retires frames pays for the conversion. */
+#define BHT_TICKS_PER_FRAME 1176u
+static inline uint64_t bht_duration(uint64_t frames, uint32_t rate) {
+  return rate == BHT_RATE ? frames * BHT_TICKS_PER_FRAME
+                          : bht_scale(frames, rate, BHT_RATE * BHT_TICKS_PER_FRAME);
+}
+static inline uint64_t bht_frames(uint64_t ticks) {
+  return ticks / BHT_TICKS_PER_FRAME;
+}
 static inline void bht_clock_reset(BhAudioClock *c, double target) {
   c->average = target;
   c->ratio = 1;

@@ -28,6 +28,7 @@ void start_iso_replay(const json &options) {
       std::array<uint8_t,4104> packet{};
       std::array<float,960> pcm{},rendered{};
       std::array<uint8_t,800> encoded{};
+      auto mic_baseline=api.bh_up_value(uplink,0,3);
       uint64_t origin=ticks(),quantum=0,capture_at=0,receive_at=0,rx_sequence=0,tx_sdus=0,tx_samples=0,rx_samples=0,wire_packets=0;
       uint64_t source_position=0,decode_errors=0;double energy=0,peak=0;
       bool held=false;uint64_t completion_due=0;
@@ -38,7 +39,7 @@ void start_iso_replay(const json &options) {
           endpoints->offline_capture(480,capture_at*48);
           capture_at=quantum+10;
         }
-        if(receive_at<=quantum) {
+        if(receive_at<=quantum*1000) {
           auto samples=rate*duration/1000000;
           for(uint32_t b=0;b<blocks;++b) {
             for(uint32_t i=0;i<samples;++i) pcm[i]=.1f*std::sin((source_position+i)*6.283185307179586*700/rate);
@@ -50,7 +51,9 @@ void start_iso_replay(const json &options) {
           put16(packet.data()+4,uint16_t(rx_sequence++));put16(packet.data()+6,uint16_t(size));
           std::memcpy(packet.data()+8,encoded.data(),size);
           require(iso_packet(packet.data(),size+8),"Offline native receive route retired");
-          receive_at=quantum+duration*blocks/1000;
+          /* Keep fractional-millisecond LC3 cadences on their original
+           * clock. Rounding 7.5 ms down at every SDU creates fake drift. */
+          receive_at+=uint64_t(duration)*blocks;
         }
         // Holding the simulated controller exercises the exact live credit
         // ledger without a Python packet producer/consumer or timeout refunds.
@@ -83,11 +86,16 @@ void start_iso_replay(const json &options) {
         if(quantum%10==0) {api.bh_mix_render(mixer,rendered.data(),480,api.bh_mix_master_value(mixer));rx_samples+=480;}
         ++quantum;
       }
+      // A live microphone keeps running after the simulated producer has
+      // stopped. Freeze the count here, before a control client can poll.
+      auto mic_gaps=api.bh_up_value(uplink,0,3)-mic_baseline;
       if(auto debt=sender.outstanding()) {
         uint8_t complete[]{0x13,5,1,uint8_t(handle),uint8_t(handle>>8),uint8_t(debt),uint8_t(debt>>8)};
         require(sender.event(complete,sizeof complete),"Final native ISO credit accounting failed");
       }
-      result.update({{"tx_sdus",tx_sdus},{"tx_samples",tx_samples},{"tx_packets",wire_packets},{"rx_samples",rx_samples},
+      result.update({{"tx_sdus",tx_sdus},{"tx_samples",tx_samples},{"tx_packets",wire_packets},
+                     {"rx_sdus",rx_sequence},{"rx_samples",rx_samples},
+                     {"microphone_underruns",mic_gaps},
                      {"decode_errors",decode_errors},{"invalid",sender.invalid},{"rms",std::sqrt(energy/std::max<uint64_t>(1,tx_samples))},{"peak",peak},
                      {"completed",sender.completed()},{"outstanding",sender.outstanding()},{"passed",true}});
     } catch(const std::exception &error) {result["passed"]=false;result["error"]=error.what();}

@@ -7,10 +7,12 @@ API int bh_mix_continuity(Mixer *m, int index, int enabled, uint32_t minimum, ui
   Input *s = &m->input[index];
   EnterCriticalSection(&s->producer);
   uint32_t rate = atomic_load(&s->source_rate);
-  if ((uint64_t)maximum * rate > (uint64_t)s->maximum * BHT_RATE) {
+  if (maximum > s->base_maximum) {
     LeaveCriticalSection(&s->producer);
     return -1;
   }
+  s->base_min = minimum;
+  s->base_max = maximum;
   minimum = (uint32_t)bht_scale(minimum, BHT_RATE, rate);
   maximum = (uint32_t)bht_scale(maximum, BHT_RATE, rate);
   atomic_store(&s->continuity_min, minimum);
@@ -148,7 +150,7 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
     if (trim > s->cursor || epoch != s->seen_epoch) {
       if (trim > s->cursor) {
         if (epoch == s->seen_epoch)
-          atomic_fetch_add(&s->dropped, trim - s->cursor);
+          atomic_fetch_add(&s->dropped, bht_duration(trim - s->cursor, source_rate));
         s->cursor = trim;
       }
       s->history_count = 0;
@@ -197,7 +199,8 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
         uint64_t headroom = s->available > reserve ? s->available-reserve : 0;
         if (expired > headroom) {
           expired = headroom;
-          atomic_fetch_add_explicit(&s->deadline_reserved, (uint64_t)s->deadline_debt - expired,
+          atomic_fetch_add_explicit(&s->deadline_reserved,
+                                    bht_duration((uint64_t)s->deadline_debt - expired, source_rate),
                                     memory_order_relaxed);
           s->deadline_debt = (double)expired;
         }
@@ -206,11 +209,13 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       s->cursor += expired;
       s->available -= expired;
       s->deadline_debt -= expired;
-      atomic_fetch_add(&s->expired, expired);
+      atomic_fetch_add(&s->expired, bht_duration(expired, source_rate));
       if (expired)
         s->history_count = 0;
       if (barrier) {
-        atomic_fetch_add_explicit(&s->deadline_fenced, (uint64_t)s->deadline_debt, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->deadline_fenced,
+                                  bht_duration((uint64_t)s->deadline_debt, source_rate),
+                                  memory_order_relaxed);
         s->phase=s->deadline_debt=0;
         if (s->last_fence!=s->cursor) {
           atomic_fetch_add(&s->fence_reanchors,1);
@@ -221,9 +226,11 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
         s->deadline_debt = 0;
       }
     }
-    uint32_t target = s->target;
+    uint32_t target = s->target, initial_support = 0;
+    int fixed_clock = 0;
     if (enhanced) {
       uint32_t floor = atomic_load(&s->continuity_min), ceiling = atomic_load(&s->continuity_max);
+      fixed_clock = floor == ceiling && floor != 0;
       /* A packetized queue oscillates by one full unit. Allow half a unit
        * on either side of its mean plus one missed delivery and filter
        * support. Cap the adjustment to four milliseconds, without changing
@@ -232,6 +239,27 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
         uint32_t needed = interval + interval/2 + future;
         if (needed > floor)
           floor = needed-floor < source_rate/250 ? needed : floor+source_rate/250;
+      }
+      /* The clock tracks the mean inventory *before* a read. A filter's
+       * future samples cannot be spent. Even perfectly regular producers
+       * leave a sawtooth of half a delivery around that mean. Allow 5 ms
+       * for acquiring capture drift, or one short voice scheduling slip.
+       * The two half-read terms below already include the reader's quantum. */
+      if ((owner == BHT_CAPTURE || owner == BHT_VOICE) && floor < ceiling) {
+        uint32_t unit = atomic_load_explicit(&s->interval_view, memory_order_acquire);
+        if (owner == BHT_VOICE && unit > source_rate / 100)
+          unit = source_rate / 100;
+        uint32_t margin = owner == BHT_CAPTURE ? source_rate / 200 : source_rate * 12 / 1000;
+        uint32_t needed = future + (unit + 1) / 2 + margin;
+        if (needed > floor)
+          floor = needed;
+        /* The first read may follow a full producer burst. Its phase is
+         * unknown until the next delivery. This bound is startup-only. */
+        if (owner == BHT_CAPTURE && unit) {
+          initial_support = future + unit + (uint32_t)ceil(native_count);
+          if (initial_support > ceiling)
+            initial_support = ceiling;
+        }
       }
       uint64_t desired =
           (uint64_t)floor + jitter + (uint64_t)ceil(native_count / 2);
@@ -265,7 +293,7 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
         observed_target = support;
     }
     retire_capture_padding(s, observed_target);
-    if (s->buffering && s->available < observed_target) {
+    if (s->buffering && (s->available < observed_target || s->available < initial_support)) {
       atomic_fetch_add(&s->prefill, presented);
       atomic_fetch_add(&s->presentation, presented);
       consumer_publish(s, epoch, control_generation, 0, 0);
@@ -290,8 +318,8 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
         s->cursor += expired;
         s->available -= expired;
         s->history_count = 0;
-        atomic_fetch_add(&s->expired, expired);
-        atomic_fetch_add(&s->recovery_discarded, expired);
+        atomic_fetch_add(&s->expired, bht_duration(expired, source_rate));
+        atomic_fetch_add(&s->recovery_discarded, bht_duration(expired, source_rate));
       }
       s->deadline_debt = 0;
       s->recover_late = 0;
@@ -315,8 +343,13 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       /* The supported +/-500ppm source mismatch needs correction headroom.
        * A clamp at the source limit rectifies jitter and slowly drains/fills
        * the queue even after the rate estimate converges to that limit. */
-      ratio = clock_update(s, native_count, observed_target,
-                           (period > 0 ? period : 3) * source_rate, period > 0 ? limit : .001);
+      /* A slow initial capture clock can use the entire filter reserve
+       * before the normal media loop settles. Keep the same rate limit. */
+      double seconds = period > 0 ? period : 3;
+      if (enhanced && (owner == BHT_CAPTURE || fixed_clock) && seconds > 1.5)
+        seconds = 1.5;
+      ratio = clock_update(s, native_count, observed_target, seconds * source_rate,
+                           period > 0 ? limit : .001);
     } else if (s->target && s->rendered > 96000) {
       double wanted = ((double)s->available - s->target) / source_rate * .02;
       if (wanted > .0005)
@@ -412,7 +445,8 @@ static int render_continuity(Mixer *m, MixRoute *route, float *output, uint32_t 
       if (framed) {
         uint64_t prior_debt = (uint64_t)s->deadline_debt;
         s->deadline_debt += position - consumed + missing * ratio;
-        atomic_fetch_add_explicit(&s->deadline_due, (uint64_t)s->deadline_debt - prior_debt,
+        atomic_fetch_add_explicit(&s->deadline_due,
+                                  bht_duration((uint64_t)s->deadline_debt - prior_debt, source_rate),
                                   memory_order_relaxed);
         s->phase = 0;
       }

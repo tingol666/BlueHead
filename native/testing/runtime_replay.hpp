@@ -66,7 +66,9 @@ void start_replay(const json &options) {
         {"scope",
          "Native synthetic HCI, codecs and PCM endpoints; no USB, playback or microphone opened"}};
   }
-  replay_worker = std::thread([this, duration, jitter, ppm, drop_every,
+  auto mic_baseline = api.bh_up_value(uplink, 0, 3);
+  auto rx_index = voice_input.load();
+  replay_worker = std::thread([this, duration, jitter, ppm, drop_every, mic_baseline, rx_index,
                                packets = std::move(packets), id, code, selected_voice,
                                damaged_source] {
     std::atomic<uint64_t> received{0}, injected_loss{0}, rendered{0}, zero_frames{0},
@@ -208,6 +210,8 @@ void start_replay(const json &options) {
         {"compressed_queue_drops", media[id]->drops.load()},
         {"voice_rx_packets", voice_rx_packets.load()},
         {"voice_tx_packets", voice_tx_packets.load()},
+        {"voice_underruns", selected_voice && rx_index >= 0 ? api.bh_mix_value(mixer, rx_index, 3) : 0},
+        {"microphone_underruns", selected_voice ? api.bh_up_value(uplink, 0, 3) - mic_baseline : 0},
         {"voice_plc_frames", voice_plc.load()}};
     {
       std::lock_guard<std::mutex> lock(replay_mutex);

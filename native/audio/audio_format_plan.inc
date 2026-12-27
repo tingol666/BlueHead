@@ -155,13 +155,10 @@ API int bh_mix_format_try_commit(BhMixFormatPlan *p) {
     s->pcm=p->pcm;s->fence=p->fence;s->capacity=p->capacity;
     p->pcm=NULL;p->fence=NULL;
     uint32_t old=p->old_rate,rate=p->rate;
-    s->target=(uint32_t)bht_scale(s->target,old,rate);
-    s->maximum=(uint32_t)bht_scale(s->maximum,old,rate);
-    atomic_store(&s->continuity_min,(uint32_t)bht_scale(atomic_load(&s->continuity_min),old,rate));
-    atomic_store(&s->continuity_max,(uint32_t)bht_scale(atomic_load(&s->continuity_max),old,rate));
-    atomic_store(&s->dropped,bht_scale(atomic_load(&s->dropped),old,rate));
-    atomic_store(&s->expired,bht_scale(atomic_load(&s->expired),old,rate));
-    atomic_store(&s->recovery_discarded,bht_scale(atomic_load(&s->recovery_discarded),old,rate));
+    s->target=(uint32_t)bht_scale(s->base_target,BHT_RATE,rate);
+    s->maximum=(uint32_t)bht_scale(s->base_maximum,BHT_RATE,rate);
+    atomic_store(&s->continuity_min,(uint32_t)bht_scale(s->base_min,BHT_RATE,rate));
+    atomic_store(&s->continuity_max,(uint32_t)bht_scale(s->base_max,BHT_RATE,rate));
     atomic_store(&s->target_view,s->target);
     atomic_store(&s->read,0);atomic_store(&s->write,0);atomic_store(&s->trim,0);
     atomic_store(&s->capture_zero_end,0);

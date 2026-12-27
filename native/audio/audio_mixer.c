@@ -1014,6 +1014,17 @@ static void retire_capture_padding(Input *s, uint32_t target) {
   uint64_t end = atomic_load_explicit(&s->capture_zero_end, memory_order_acquire);
   if (end <= s->cursor || s->available <= target) return;
   uint64_t extra = s->available - target;
+  /* The control target is the mean before each read, not the high water
+   * immediately after a capture callback. Retiring to that mean at unmute
+   * steals half a delivery from the following trough. Preserve the normal
+   * burst envelope. This applies only to queued mute padding, never to
+   * steady playback, the clock setpoint or the negotiated LE budget. */
+  if (atomic_load_explicit(&s->gap_owner, memory_order_relaxed) == BHT_CAPTURE) {
+    uint32_t unit = atomic_load_explicit(&s->interval_view, memory_order_acquire);
+    uint32_t half = (unit + 1) / 2;
+    if (extra <= half) return;
+    extra -= half;
+  }
   if (extra > end - s->cursor) extra = end - s->cursor;
   s->cursor += extra;
   s->available -= extra;

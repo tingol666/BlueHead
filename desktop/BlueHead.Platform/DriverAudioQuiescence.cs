@@ -199,12 +199,12 @@ public static partial class Drivers
             return result;
         }
     }
-    private static void BindAndConfirm(DriverRecord record, string inf, bool dedicated)
+    private static void BindDedicatedAndConfirm(DriverRecord record, string inf)
     {
         using var audio = QuiesceDriverAudio(record);
         record.ReleaseDiagnostic = null;
-        record.RebootRequired = Bind(record.InstanceId, inf);
+        record.RebootRequired = BindDedicated(record, inf);
         record.SystemRadioReady = false;
-        WaitForDriverReady(record, dedicated);
+        WaitForDriverReady(record, true);
     }
 }

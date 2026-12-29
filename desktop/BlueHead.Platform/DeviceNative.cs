@@ -33,7 +33,12 @@ internal static class DeviceNative
     { public uint Size, Rank, Flags; public UIntPtr PrivateData; public uint Reserved; }
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetupDiGetDriverInstallParams(IntPtr set, ref DeviceInfo device, ref DriverInfo driver, ref DriverInstallParameters parameters);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetupDiGetINFClass(string path, out Guid guid, StringBuilder name, int length, out int required);
-    internal static bool IsBluetoothInf(string path) => SetupDiGetINFClass(path, out var guid, new StringBuilder(256), 256, out _) && guid == new Guid("e0cbf06c-cd8b-4647-bb8a-263b43f0f974");
+    internal static bool IsBluetoothInf(string path)
+    {
+        if (!SetupDiGetINFClass(path, out var guid, new StringBuilder(256), 256, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "无法确认驱动类型，请等 Windows 完成驱动更新后重新检测。");
+        return guid == new Guid("e0cbf06c-cd8b-4647-bb8a-263b43f0f974");
+    }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] internal struct InstallParameters
     {
         public uint Size, Flags, FlagsEx;

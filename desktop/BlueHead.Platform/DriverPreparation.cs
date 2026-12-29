@@ -70,7 +70,7 @@ public static partial class Drivers
         using (var lease = new DriverOperationLease())
         {
             RequireReceiverStopped(instanceId);
-            var record = ReadRecord(instanceId) ?? BackupAsync(instanceId).GetAwaiter().GetResult();
+            var record = ReadRecord(instanceId) ?? BackupCore(instanceId);
             try
             {
                 record.Error = null;
@@ -121,10 +121,13 @@ public static partial class Drivers
         public bool ProbeDedicated() => PrepareControllerRestore(record);
         public void BindDedicated()
         {
+            // The handoff may have initialized a newer OEM package than the
+            // one saved before the previous dedicated session.
+            BackupCore(record.InstanceId, record);
             var package = Path.Combine(RecordDirectory(record.InstanceId), "winusb"); SecureDirectory(package);
             LibWdi.Prepare(record.InstanceId, package);
             Stage("bootstrap_binding_winusb");
-            BindAndConfirm(record, Path.Combine(package, "bluehead.inf"), true);
+            BindDedicatedAndConfirm(record, Path.Combine(package, "bluehead.inf"));
         }
     }
 
